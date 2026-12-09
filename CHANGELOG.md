@@ -63,11 +63,11 @@ used as its GitHub release notes.
 
 ## 1.0.2
 
-- Updated the action description.
+- Updated the action description for medical device SBOM compliance.
 
 ## 1.0.1
 
-- Positioned the action for medical device SBOM compliance.
+- Documentation and marketplace description changes only.
 
 ## 1.0.0
 
