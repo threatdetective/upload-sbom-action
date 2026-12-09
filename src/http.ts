@@ -1,0 +1,117 @@
+import { HttpClient } from "@actions/http-client";
+import { describeError, sanitizeForLog } from "./text";
+
+const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
+
+export interface HttpRequest {
+  method?: "GET" | "POST";
+  headers?: Record<string, string>;
+  body?: FormData;
+  /** Budget for the whole exchange, including reading the response body. */
+  timeoutMs: number;
+  maxResponseBytes?: number;
+}
+
+export interface HttpResponse {
+  status: number;
+  headers: Headers;
+  body: string;
+}
+
+/** A transport-level failure: no usable HTTP response was received. */
+export class HttpError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "HttpError";
+  }
+}
+
+export type RequestFn = (
+  url: string,
+  request: HttpRequest,
+) => Promise<HttpResponse>;
+
+let proxyResolver: HttpClient | undefined;
+
+/**
+ * Node's fetch ignores HTTPS_PROXY / NO_PROXY, while the toolkit client used
+ * to obtain the OIDC token honours them. Borrow the toolkit's dispatcher so
+ * both requests take the same route on runners behind a corporate proxy.
+ */
+function proxyDispatcher(url: string): unknown {
+  proxyResolver ??= new HttpClient("upload-sbom-action");
+  return proxyResolver.getAgentDispatcher(url);
+}
+
+export const httpRequest: RequestFn = async (url, request) => {
+  const method = request.method ?? "GET";
+  const maxBytes = request.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+  const controller = new AbortController();
+  let timedOut = false;
+  // The timer stays armed until the body has been read: clearing it once
+  // the headers arrive would let a stalled body hang the job indefinitely.
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, request.timeoutMs);
+
+  try {
+    const init = {
+      method,
+      headers: request.headers,
+      body: request.body,
+      // Never follow redirects: a 307/308 would re-send the SBOM to
+      // wherever the Location header points, including plain HTTP.
+      redirect: "manual",
+      signal: controller.signal,
+      dispatcher: proxyDispatcher(url),
+    };
+    const response = await fetch(url, init as RequestInit);
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location") ?? "an unknown URL";
+      throw new HttpError(
+        `${method} ${url} was redirected (HTTP ${response.status}) to ` +
+          `${sanitizeForLog(location, 200)}. Redirects are not followed; ` +
+          "check the api-url input.",
+      );
+    }
+
+    return {
+      status: response.status,
+      headers: response.headers,
+      body: await readBody(response, maxBytes),
+    };
+  } catch (error) {
+    if (timedOut) {
+      throw new HttpError(
+        `${method} ${url} timed out after ${request.timeoutMs / 1000}s`,
+      );
+    }
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(`${method} ${url} failed: ${describeError(error)}`);
+  } finally {
+    clearTimeout(timer);
+    // Releases the connection on every early exit; a no-op after success
+    controller.abort();
+  }
+};
+
+async function readBody(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) return "";
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      throw new HttpError(
+        `Response body exceeded the ${maxBytes} byte limit; refusing to read further.`,
+      );
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}

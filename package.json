@@ -1,15 +1,19 @@
 {
   "name": "upload-sbom-action",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Upload CycloneDX SBOM to Threat Detective",
   "main": "dist/index.js",
   "scripts": {
-    "build": "ncc build src/main.ts -o dist",
-    "format": "prettier --write 'src/**/*.ts'",
-    "format:check": "prettier --check 'src/**/*.ts'"
+    "build": "ncc build src/main.ts -o dist --license licenses.txt",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.json && node --test \"lib/tests/**/*.test.js\"",
+    "format": "prettier --write \"src/**/*.ts\" \"tests/**/*.ts\"",
+    "format:check": "prettier --check \"src/**/*.ts\" \"tests/**/*.ts\"",
+    "all": "npm run format:check && npm run build && npm test"
   },
   "dependencies": {
-    "@actions/core": "2.0.3"
+    "@actions/core": "2.0.3",
+    "@actions/http-client": "3.0.2"
   },
   "devDependencies": {
     "@types/node": "^24.13.3",
@@ -17,5 +21,8 @@
     "prettier": "^3.9.6",
     "typescript": "^5.9.3"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  }
 }

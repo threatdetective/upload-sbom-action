@@ -13,7 +13,7 @@ inputs:
     description: 'Path to CycloneDX JSON SBOM file'
     required: true
   api-url:
-    description: 'Threat Detective API base URL'
+    description: 'Threat Detective API base URL (must be HTTPS)'
     required: false
     default: 'https://eu.threatdetectivehq.com'
   software-item-name:
@@ -27,21 +27,20 @@ inputs:
     required: false
     default: 'true'
   audience:
-    description: 'OIDC audience claim'
+    description: 'OIDC audience claim. Defaults to https://eu.threatdetectivehq.com; required when api-url is not a Threat Detective host'
     required: false
-    default: 'https://eu.threatdetectivehq.com'
   wait-for-completion:
     description: 'Poll the import status until processing completes'
     required: false
     default: 'false'
   poll-timeout:
-    description: 'Maximum seconds to wait for import completion'
+    description: 'Maximum seconds to wait for import completion (1-21600)'
     required: false
     default: '120'
 
 outputs:
   status:
-    description: 'Import status: queued, existing, completed, or failed'
+    description: 'Import status: queued, existing, completed, or failed (stays queued if waiting timed out)'
   import-id:
     description: 'Import job ID (if queued)'
   software-item-version-id:
