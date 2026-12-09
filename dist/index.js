@@ -32282,6 +32282,18 @@ async function pollImport(options, deps) {
         catch (error) {
             if (!(error instanceof http_1.HttpError))
                 throw error;
+            const failed = error.status;
+            if (failed !== undefined &&
+                failed >= 400 &&
+                failed < 500 &&
+                failed !== 408 &&
+                failed !== 429) {
+                // The status is known even though the body was unusable, and
+                // retrying cannot fix an authorisation or not-found error
+                throw new text_1.ActionError(`Could not check the import status (HTTP ${failed}): ` +
+                    `${error.message} The SBOM was uploaded; check the Threat ` +
+                    "Detective dashboard for the import result.");
+            }
             // The upload already succeeded; a network blip is worth riding out
             deps.warning(`Status check failed, will retry: ${error.message}`);
             await pause(exports.POLL_INTERVAL_MS);
@@ -32342,9 +32354,12 @@ const text_1 = __nccwpck_require__(8992);
 const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
 /** A transport-level failure: no usable HTTP response was received. */
 class HttpError extends Error {
-    constructor(message) {
+    /** Set when the server answered but the response could not be used. */
+    status;
+    constructor(message, status) {
         super(message);
         this.name = "HttpError";
+        this.status = status;
     }
 }
 exports.HttpError = HttpError;
@@ -32420,7 +32435,7 @@ async function readBody(response, maxBytes) {
             break;
         total += value.byteLength;
         if (total > maxBytes) {
-            throw new HttpError(`Response body exceeded the ${maxBytes} byte limit; refusing to read further.`);
+            throw new HttpError(`Response body (HTTP ${response.status}) exceeded the ${maxBytes} byte limit; refusing to read further.`, response.status);
         }
         chunks.push(value);
     }

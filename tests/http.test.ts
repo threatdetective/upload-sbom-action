@@ -104,6 +104,7 @@ test("refuses response bodies over the size limit", async () => {
     httpRequest(`${base}/large`, { timeoutMs: 5000, maxResponseBytes: 1000 }),
     (error: Error) =>
       error instanceof HttpError &&
+      error.status === 200 &&
       /exceeded the 1000 byte limit/.test(error.message),
   );
 });

@@ -20,9 +20,13 @@ export interface HttpResponse {
 
 /** A transport-level failure: no usable HTTP response was received. */
 export class HttpError extends Error {
-  constructor(message: string) {
+  /** Set when the server answered but the response could not be used. */
+  readonly status: number | undefined;
+
+  constructor(message: string, status?: number) {
     super(message);
     this.name = "HttpError";
+    this.status = status;
   }
 }
 
@@ -108,7 +112,8 @@ async function readBody(response: Response, maxBytes: number): Promise<string> {
     total += value.byteLength;
     if (total > maxBytes) {
       throw new HttpError(
-        `Response body exceeded the ${maxBytes} byte limit; refusing to read further.`,
+        `Response body (HTTP ${response.status}) exceeded the ${maxBytes} byte limit; refusing to read further.`,
+        response.status,
       );
     }
     chunks.push(value);

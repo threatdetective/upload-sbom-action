@@ -383,6 +383,29 @@ test("pollImport fails fast on 403 and 404 instead of waiting for the timeout", 
   }
 });
 
+test("pollImport fails fast on a 4xx whose body could not be read", async () => {
+  const h = harness([new HttpError("Response body too large", 403)]);
+  await assert.rejects(
+    pollImport(pollOptions, h.deps),
+    (error: Error) =>
+      error instanceof ActionError &&
+      /Could not check the import status \(HTTP 403\)/.test(error.message),
+  );
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.sleeps, []);
+});
+
+test("pollImport retries a 5xx or 429 whose body could not be read", async () => {
+  const h = harness([
+    new HttpError("Response body too large", 502),
+    new HttpError("Response body too large", 429),
+    response(200, { status: "completed" }),
+  ]);
+  const result = await pollImport(pollOptions, h.deps);
+  assert.equal(result.outcome, "finished");
+  assert.equal(h.warnings.length, 2);
+});
+
 test("pollImport rides out network errors, 5xx and unparseable bodies", async () => {
   const h = harness([
     new HttpError("GET x failed: fetch failed: ECONNRESET"),

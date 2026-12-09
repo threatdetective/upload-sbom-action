@@ -370,6 +370,22 @@ export async function pollImport(
       });
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
+      const failed = error.status;
+      if (
+        failed !== undefined &&
+        failed >= 400 &&
+        failed < 500 &&
+        failed !== 408 &&
+        failed !== 429
+      ) {
+        // The status is known even though the body was unusable, and
+        // retrying cannot fix an authorisation or not-found error
+        throw new ActionError(
+          `Could not check the import status (HTTP ${failed}): ` +
+            `${error.message} The SBOM was uploaded; check the Threat ` +
+            "Detective dashboard for the import result.",
+        );
+      }
       // The upload already succeeded; a network blip is worth riding out
       deps.warning(`Status check failed, will retry: ${error.message}`);
       await pause(POLL_INTERVAL_MS);
