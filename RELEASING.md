@@ -17,15 +17,16 @@ on `main` before any tag exists.
 ## Steps
 
 1. **Open a pull request** that sets the new version in `package.json`
-   (`npm version <X.Y.Z> --no-git-tag-version`). Run `npm run all` and
-   commit `dist/` if it changed.
+   (`npm version <X.Y.Z> --no-git-tag-version`) and adds a section for it
+   to `CHANGELOG.md`, written for people who use the action. Run
+   `npm run all` and commit `dist/` if it changed.
 2. **Merge it** once the `check` (CI) and `test` (integration) jobs pass.
 3. **Run the Release workflow** from the Actions tab, on `main`, entering
    the version without the `v`. It re-runs CI on that commit and checks
    that the version matches `package.json` and has not been released
    before. It then creates a **draft** release. No tag exists yet.
-4. **Review and publish the draft** on the Releases page. Edit the
-   generated notes and tick *Publish this Action to the GitHub
+4. **Review and publish the draft** on the Releases page. Replace the
+   generated notes with the version's `CHANGELOG.md` section and tick *Publish this Action to the GitHub
    Marketplace*. Publishing creates the `vX.Y.Z` tag.
 5. **Confirm the Release workflow ran again** for the published release.
    It re-verifies the tagged commit (CI, on `main`, version matches) and
