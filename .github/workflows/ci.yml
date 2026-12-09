@@ -1,36 +1,57 @@
-name: Lint
+name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  # Reused by the release workflow so a release is gated on the same checks
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  lint:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
+      # No dependency cache: this workflow also gates releases, and a cache
+      # is shared state that another run could have written to.
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
-          cache: npm
 
-      - run: npm ci
+      # --ignore-scripts: dependency install scripts never run in CI
+      - run: npm ci --ignore-scripts
+
+      - name: Verify registry signatures
+        run: npm audit signatures
 
       - name: Check formatting
         run: npm run format:check
 
+      - name: Type check
+        run: npm run typecheck
+
       - name: Build
         run: npm run build
 
+      # The committed bundle is what consumers run, so it must be exactly
+      # what the source builds to. Untracked files count as a difference.
       - name: Check dist/ is up to date
         run: |
           if [ -n "$(git status --porcelain dist/)" ]; then
             echo "::error::dist/ is out of date. Run 'npm run build' and commit the changes."
-            git diff dist/
+            git status --porcelain dist/
+            git diff --stat dist/
             exit 1
           fi
+
+      # Unit tests, plus end-to-end tests that run dist/index.js against a
+      # local mock of the OIDC endpoint and the Threat Detective API
+      - name: Test
+        run: npm test
