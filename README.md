@@ -33,21 +33,21 @@ A GitHub Action that uploads a [CycloneDX](https://cyclonedx.org/) SBOM to [Thre
 
 | Input | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `project-id` | Yes | — | Threat Detective project ID |
-| `sbom-file` | Yes | — | Path to CycloneDX JSON SBOM file |
+| `project-id` | Yes | — | Threat Detective project ID (letters, digits, `-` and `_` only) |
+| `sbom-file` | Yes | — | Path to CycloneDX JSON SBOM file, inside the workspace (max 50 MB) |
 | `api-url` | No | `https://eu.threatdetectivehq.com` | Threat Detective API base URL (must be HTTPS) |
 | `software-item-name` | No | _(from SBOM)_ | Override the target software item name |
 | `version` | No | _(from SBOM)_ | Override the version label |
 | `auto-create` | No | `true` | Create the software item if it does not exist |
-| `audience` | No | `https://eu.threatdetectivehq.com` | OIDC audience claim (must match your trust policy) |
+| `audience` | No | `https://eu.threatdetectivehq.com` | OIDC audience claim (must match your trust policy). Required when `api-url` is not a `threatdetectivehq.com` host |
 | `wait-for-completion` | No | `false` | Poll the import status until processing completes |
-| `poll-timeout` | No | `120` | Maximum seconds to wait for import completion |
+| `poll-timeout` | No | `120` | Maximum seconds to wait for import completion (1–21600) |
 
 ## Outputs
 
 | Output | Description |
 |--------|-------------|
-| `status` | Import status: `queued`, `existing`, `completed`, or `failed` |
+| `status` | Import status: `queued`, `existing`, `completed`, or `failed`. Stays `queued` if waiting timed out |
 | `import-id` | Import job ID (when queued) |
 | `software-item-version-id` | ID of the created or matched software item version |
 | `software-item-name` | Name of the software item |
@@ -73,7 +73,7 @@ jobs:
   upload-sbom:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0
@@ -131,7 +131,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build Docker image
         run: docker build -t myapp:latest .
@@ -169,7 +169,7 @@ jobs:
   upload-sbom:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Generate SBOM
         uses: anchore/sbom-action@v0
@@ -195,32 +195,61 @@ jobs:
 | The matching trust policy is disabled | Policy exists but is disabled | Enable it in your project settings |
 | Repository not allowed | Subject filter mismatch | Update the subject filter to include your repository (e.g. `repo:org/repo:*`) |
 | OIDC audience does not match | Audience mismatch | Set the `audience` input to match your trust policy's audience value |
-| OIDC token has expired | Token expired before upload | Reduce the number of steps before the upload, or increase token lifetime |
-| Invalid SBOM | Bad file format | Ensure the file is valid CycloneDX JSON with `bomFormat: "CycloneDX"` |
-| Rate limit exceeded | Too many uploads | Stagger your CI pipelines or reduce upload frequency |
+| OIDC token has expired | Token expired before upload | The token is requested when the action starts, so this usually means a clock or network problem; re-run the job |
+| Invalid SBOM | Bad file format | Ensure the file is valid CycloneDX JSON with `bomFormat: "CycloneDX"`. The server's explanation is shown after the error |
+| Rate limit exceeded | Too many uploads | The action retries twice before failing. Stagger your CI pipelines or reduce upload frequency |
+| The audience input is required | `api-url` is not a Threat Detective host | Set `audience` to the value in that server's trust policy |
+| Upload failed: … was redirected | `api-url` points at a URL that redirects | Use the final HTTPS URL; redirects are never followed |
+| Upload failed: … fetch failed: … | Network, DNS, TLS or proxy problem | The text after `fetch failed:` is the cause. Behind a proxy, set `HTTPS_PROXY` on the runner |
+| Could not check the import status | The upload worked but the status check was refused | Check the trust policy; the import result is in the Threat Detective dashboard |
 | Project not found | Wrong project ID | Check `project-id` matches your Threat Detective project |
 
 ## How It Works
 
-1. The action requests a short-lived OIDC JWT from GitHub's identity provider using `@actions/core.getIDToken()`.
-2. It uploads the SBOM file to the Threat Detective API with the JWT as a Bearer token.
-3. Threat Detective verifies the JWT signature against GitHub's JWKS endpoint and checks it against your trust policy (audience, subject filter, claim conditions).
-4. If `wait-for-completion` is enabled, the action polls the import status endpoint until processing completes or the timeout is reached.
-5. A job summary table is written with the upload results.
+1. The action validates its inputs and reads the SBOM file. Nothing is requested from GitHub or sent anywhere until this passes.
+2. It requests a short-lived OIDC JWT from GitHub's identity provider using `@actions/core.getIDToken()`.
+3. It uploads the SBOM file to the Threat Detective API with the JWT as a Bearer token. An upload the server reports it was too busy to accept (HTTP 429 or 503) is retried up to twice.
+4. Threat Detective verifies the JWT signature against GitHub's JWKS endpoint and checks it against your trust policy (audience, subject filter, claim conditions).
+5. If `wait-for-completion` is enabled, the action polls the import status endpoint until processing completes or the timeout is reached. If the token expires during a long wait, a fresh one is requested.
+6. A job summary table is written with the upload results.
 
 No long-lived secrets are stored or configured — authentication relies on a short-lived GitHub OIDC token, which is transmitted to Threat Detective as a Bearer token over HTTPS and expires within minutes.
 
+### Proxies and private certificate authorities
+
+On self-hosted runners behind a proxy, the action honours `HTTPS_PROXY` and `NO_PROXY` for both the token request and the upload. To trust a private certificate authority, set `NODE_EXTRA_CA_CERTS` on the runner.
+
 ## Security
 
-- **HTTPS only**: The `api-url` input must use HTTPS. The action refuses to send OIDC tokens over plaintext HTTP.
-- **Workspace confinement**: The `sbom-file` path is restricted to the GitHub Actions workspace directory, preventing path traversal on self-hosted runners.
+- **HTTPS only**: The `api-url` input must use HTTPS, and may not contain credentials or a query string. The action refuses to send OIDC tokens over plaintext HTTP.
+- **Token bound to its destination**: A token minted for the default Threat Detective audience is only sent to a `threatdetectivehq.com` host. Pointing `api-url` anywhere else requires an explicit `audience`, and logs a warning.
+- **No redirects**: Redirects are never followed, so neither the token nor the SBOM can be forwarded to another host.
+- **Workspace confinement**: The `sbom-file` path is restricted to the GitHub Actions workspace directory (symlinks are resolved first), preventing path traversal on self-hosted runners. It must be a regular file.
 - **Token masking**: The OIDC token is masked from workflow logs via `core.setSecret()`.
-- **Request timeouts**: All HTTP requests have a 30-second timeout to prevent runner hang attacks.
-- **Pinning**: For production workflows, pin this action to a specific commit SHA rather than a mutable tag:
+- **Untrusted responses**: API responses are validated before use, and any server-supplied text is stripped of control characters before it is logged, so a response cannot inject workflow commands.
+- **Bounded requests**: Every request has a deadline that covers the whole exchange including the response body (120 seconds for the upload, 30 seconds per status check), and response bodies are capped at 1 MB.
+- **Pinning**: For production workflows, pin this action to the full commit SHA of a release rather than a mutable tag. The SHA of each release is shown on the [releases page](https://github.com/threatdetective/upload-sbom-action/releases):
 
   ```yaml
-  - uses: threatdetective/upload-sbom-action@5598b3142c34c3b74ed984dc70bdb3c9bac045f7 # v1.0.0
+  - uses: threatdetective/upload-sbom-action@<full-commit-sha> # v1.1.0
   ```
+
+See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+
+## Development
+
+Requires Node.js 24.
+
+```bash
+npm ci --ignore-scripts
+npm run all        # format check, build dist/, type check and run every test
+```
+
+- `npm test` runs the unit tests and the end-to-end tests. The end-to-end tests execute the bundled `dist/index.js` against a local mock of GitHub's OIDC endpoint and the Threat Detective API (this needs `openssl` to create a throwaway certificate), so run `npm run build` first after changing `src/`.
+- `dist/` is committed because GitHub runs it directly. CI fails if it does not match what the source builds to.
+- The **Integration Test** workflow additionally uploads a test SBOM to the production API on every push and same-repository pull request.
+
+Releases are described in [RELEASING.md](RELEASING.md).
 
 ## License
 

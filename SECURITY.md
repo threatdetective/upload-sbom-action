@@ -16,12 +16,49 @@ We will acknowledge reports within 3 business days.
 
 ## Security Design Notes
 
+### What the action trusts
+
+- **Workflow inputs are validated, not trusted.** `project-id` is
+  restricted to a safe character set because it becomes a URL path
+  segment; `api-url` must be HTTPS without credentials or a query string.
+- **The API response is untrusted.** It is validated before use, and
+  server-supplied text is stripped of control characters before it is
+  logged so it cannot inject workflow commands. This matters because
+  names and versions originate in the SBOM, which may be derived from
+  content the workflow author does not control.
+
+### The OIDC token
+
 - Authentication uses short-lived GitHub OIDC tokens only; the action
   stores no long-lived credentials.
-- The OIDC token is masked from workflow logs and is only ever sent
-  over HTTPS.
-- The `sbom-file` path is confined to the workflow workspace
-  (symlinks are resolved before the check).
+- The token is masked from workflow logs and is only ever sent over
+  HTTPS.
+- A token minted for the default Threat Detective audience is only sent
+  to a `threatdetectivehq.com` host. Any other `api-url` requires an
+  explicit `audience`, so a third-party server never receives a token it
+  could replay against Threat Detective.
+- Redirects are never followed.
+
+### The SBOM file
+
+- The `sbom-file` path is confined to the workflow workspace (symlinks
+  are resolved before the check). The file is opened once and validated
+  through that descriptor, and must be a regular file of at most 50 MB.
+
+### Availability
+
+- Every request has a deadline covering the whole exchange, including
+  the response body, and response bodies are capped at 1 MB.
+
+### Supply chain
+
 - All third-party GitHub Actions used by this repository's workflows
   are pinned to commit SHAs, and npm dependencies are locked via
   `package-lock.json`.
+- CI installs dependencies with `--ignore-scripts`, verifies registry
+  signatures, and fails if the committed `dist/` differs from what the
+  source builds to.
+- The workflow that can mint OIDC tokens (the integration test) installs
+  no dependencies; it runs only the committed bundle.
+- Releases are cut by a workflow that re-runs CI on the exact commit
+  being released; see [RELEASING.md](RELEASING.md).
