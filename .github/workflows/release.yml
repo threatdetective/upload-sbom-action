@@ -20,8 +20,10 @@ on:
 
 permissions: {}
 
+# One group per stage, so drafting a release can never displace a queued
+# run that is waiting to move the major tag
 concurrency:
-  group: release
+  group: release-${{ github.event_name }}
   cancel-in-progress: false
 
 jobs:

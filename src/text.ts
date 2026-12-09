@@ -27,13 +27,18 @@ export function truncate(
  * any stdout line starting with "::" as a workflow command, so a value
  * containing a newline could otherwise inject commands such as ::add-mask::
  * or ::error::. Collapsing control characters keeps it on a single line.
+ * The runner also still honours the legacy "##[command]" form, and looks
+ * for it anywhere in a line, so that marker is broken up as well.
  */
 export function sanitizeForLog(
   value: unknown,
   maxLength: number = DEFAULT_MAX_LENGTH,
 ): string {
   const s = typeof value === "string" ? value : String(value);
-  return truncate(s.replace(CONTROL_CHARACTERS, " ").trim(), maxLength);
+  const singleLine = s
+    .replace(CONTROL_CHARACTERS, " ")
+    .replace(/##\[/g, "## [");
+  return truncate(singleLine.trim(), maxLength);
 }
 
 export function escapeHtml(s: string): string {

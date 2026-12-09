@@ -127,11 +127,11 @@ async function uploadAndReport(): Promise<void> {
 
   const importId = upload.importId;
   if (!importId) {
-    core.warning(
-      "The API did not return an import ID, so completion cannot be awaited.",
-    );
     await writeSummary(upload, null, upload.status);
-    return;
+    throw new ActionError(
+      "The SBOM was uploaded, but the API did not return an import ID, so " +
+        "completion could not be checked. See the Threat Detective dashboard.",
+    );
   }
 
   let importStatus: ImportStatus | null = null;

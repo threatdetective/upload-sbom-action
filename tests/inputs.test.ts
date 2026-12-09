@@ -116,6 +116,23 @@ test("resolveAudience only defaults for Threat Detective hosts", () => {
     () => resolveAudience("", "https://td.internal.example"),
     /audience input is required/,
   );
+  // Naming a Threat Detective audience explicitly does not get round it
+  for (const audience of [
+    DEFAULT_AUDIENCE,
+    "https://us.threatdetectivehq.com/",
+  ]) {
+    assert.throws(
+      () => resolveAudience(audience, "https://td.internal.example"),
+      /Refusing to send/,
+    );
+  }
+  assert.equal(
+    resolveAudience(
+      "https://us.threatdetectivehq.com",
+      "https://us.threatdetectivehq.com",
+    ),
+    "https://us.threatdetectivehq.com",
+  );
 });
 
 test("parsePollTimeout accepts whole seconds in range only", () => {

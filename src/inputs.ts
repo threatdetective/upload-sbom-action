@@ -105,17 +105,36 @@ export function isThreatDetectiveHost(hostname: string): boolean {
   );
 }
 
+function isThreatDetectiveAudience(audience: string): boolean {
+  if (audience === DEFAULT_AUDIENCE) return true;
+  try {
+    return isThreatDetectiveHost(new URL(audience).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Chooses the OIDC audience. A token minted for the default Threat Detective
  * audience is only ever sent to a Threat Detective host: any other server
  * that received it could replay it against Threat Detective until it
  * expires. Pointing api-url elsewhere therefore requires an explicit
- * audience.
+ * audience, and that audience may not be a Threat Detective one.
  */
 export function resolveAudience(raw: string, apiUrl: string): string {
-  if (raw) return raw;
   const hostname = new URL(apiUrl).hostname;
-  if (isThreatDetectiveHost(hostname)) return DEFAULT_AUDIENCE;
+  const trustedHost = isThreatDetectiveHost(hostname);
+  if (raw) {
+    if (!trustedHost && isThreatDetectiveAudience(raw)) {
+      throw new ActionError(
+        `The audience "${raw}" belongs to Threat Detective, but api-url ` +
+          `(${hostname}) is not a Threat Detective host. Refusing to send ` +
+          "that token to another server.",
+      );
+    }
+    return raw;
+  }
+  if (trustedHost) return DEFAULT_AUDIENCE;
   throw new ActionError(
     `The audience input is required when api-url (${hostname}) is not a ` +
       "Threat Detective host. Set audience to the value configured in the " +

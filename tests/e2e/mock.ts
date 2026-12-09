@@ -294,6 +294,16 @@ export class MockEnvironment {
           version: "1\r\n::add-mask::CycloneDX",
           message: "x",
         });
+      case "no-import-id":
+        return json(res, 200, {
+          status: "queued",
+          software_item_name: "demo-app",
+        });
+      case "legacy-inject":
+        return json(res, 200, {
+          status: "existing",
+          message: "dup ##[error]spoofed",
+        });
       case "empty-object":
         return json(res, 200, {});
       case "null-fields":
@@ -415,6 +425,7 @@ export function parseOutputs(content: string): Record<string, string> {
 export function workflowCommands(log: string): string[] {
   return log
     .split(/\r?\n/)
-    .filter((line) => line.startsWith("::"))
+    .map((line) => line.trimStart())
+    .filter((line) => line.startsWith("::") || line.includes("##["))
     .map((line) => /^::([a-z-]+)/.exec(line)?.[1] ?? line);
 }

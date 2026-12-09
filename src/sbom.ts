@@ -83,14 +83,19 @@ export function readSbomFile(
         content.length - offset,
         null,
       );
-      if (read === 0) break;
+      if (read === 0) {
+        // Truncated after fstat: never upload part of an SBOM
+        throw new ActionError(
+          `SBOM file changed while it was being read: ${realPath}`,
+        );
+      }
       offset += read;
     }
 
     return {
       path: realPath,
       name: path.basename(realPath),
-      content: content.subarray(0, offset),
+      content,
     };
   } finally {
     fs.closeSync(fd);

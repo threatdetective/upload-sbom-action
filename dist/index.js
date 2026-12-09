@@ -32187,7 +32187,10 @@ function parseImportStatus(body) {
 function retryAfterSeconds(response, fallback, now) {
     let seconds;
     const parsed = parseJson(response.body);
-    if (isRecord(parsed) && typeof parsed.retry_after === "number") {
+    if (isRecord(parsed) &&
+        typeof parsed.retry_after === "number" &&
+        Number.isFinite(parsed.retry_after) &&
+        parsed.retry_after >= 0) {
         seconds = parsed.retry_after;
     }
     if (seconds === undefined) {
@@ -32515,18 +32518,35 @@ function isThreatDetectiveHost(hostname) {
     return (host === THREAT_DETECTIVE_DOMAIN ||
         host.endsWith(`.${THREAT_DETECTIVE_DOMAIN}`));
 }
+function isThreatDetectiveAudience(audience) {
+    if (audience === exports.DEFAULT_AUDIENCE)
+        return true;
+    try {
+        return isThreatDetectiveHost(new URL(audience).hostname);
+    }
+    catch {
+        return false;
+    }
+}
 /**
  * Chooses the OIDC audience. A token minted for the default Threat Detective
  * audience is only ever sent to a Threat Detective host: any other server
  * that received it could replay it against Threat Detective until it
  * expires. Pointing api-url elsewhere therefore requires an explicit
- * audience.
+ * audience, and that audience may not be a Threat Detective one.
  */
 function resolveAudience(raw, apiUrl) {
-    if (raw)
-        return raw;
     const hostname = new URL(apiUrl).hostname;
-    if (isThreatDetectiveHost(hostname))
+    const trustedHost = isThreatDetectiveHost(hostname);
+    if (raw) {
+        if (!trustedHost && isThreatDetectiveAudience(raw)) {
+            throw new text_1.ActionError(`The audience "${raw}" belongs to Threat Detective, but api-url ` +
+                `(${hostname}) is not a Threat Detective host. Refusing to send ` +
+                "that token to another server.");
+        }
+        return raw;
+    }
+    if (trustedHost)
         return exports.DEFAULT_AUDIENCE;
     throw new text_1.ActionError(`The audience input is required when api-url (${hostname}) is not a ` +
         "Threat Detective host. Set audience to the value configured in the " +
@@ -32691,9 +32711,9 @@ async function uploadAndReport() {
     }
     const importId = upload.importId;
     if (!importId) {
-        core.warning("The API did not return an import ID, so completion cannot be awaited.");
         await (0, summary_1.writeSummary)(upload, null, upload.status);
-        return;
+        throw new text_1.ActionError("The SBOM was uploaded, but the API did not return an import ID, so " +
+            "completion could not be checked. See the Threat Detective dashboard.");
     }
     let importStatus = null;
     let state = "queued";
@@ -32840,14 +32860,16 @@ function readSbomFile(sbomFile, workspace) {
         let offset = 0;
         while (offset < content.length) {
             const read = fs.readSync(fd, content, offset, content.length - offset, null);
-            if (read === 0)
-                break;
+            if (read === 0) {
+                // Truncated after fstat: never upload part of an SBOM
+                throw new text_1.ActionError(`SBOM file changed while it was being read: ${realPath}`);
+            }
             offset += read;
         }
         return {
             path: realPath,
             name: path.basename(realPath),
-            content: content.subarray(0, offset),
+            content,
         };
     }
     finally {
@@ -32982,10 +33004,15 @@ function truncate(s, maxLength = DEFAULT_MAX_LENGTH) {
  * any stdout line starting with "::" as a workflow command, so a value
  * containing a newline could otherwise inject commands such as ::add-mask::
  * or ::error::. Collapsing control characters keeps it on a single line.
+ * The runner also still honours the legacy "##[command]" form, and looks
+ * for it anywhere in a line, so that marker is broken up as well.
  */
 function sanitizeForLog(value, maxLength = DEFAULT_MAX_LENGTH) {
     const s = typeof value === "string" ? value : String(value);
-    return truncate(s.replace(CONTROL_CHARACTERS, " ").trim(), maxLength);
+    const singleLine = s
+        .replace(CONTROL_CHARACTERS, " ")
+        .replace(/##\[/g, "## [");
+    return truncate(singleLine.trim(), maxLength);
 }
 function escapeHtml(s) {
     return s

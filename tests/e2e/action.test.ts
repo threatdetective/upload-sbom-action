@@ -97,6 +97,26 @@ test("server-supplied text cannot inject workflow commands", async () => {
   );
 });
 
+test("legacy ##[command] markers from the server are neutralised", async () => {
+  const result = await mock.run({ "project-id": "legacy-inject" });
+  assert.equal(result.code, 0, result.log);
+  assert.equal(result.log.includes("##["), false);
+  assert.match(result.log, /SBOM already imported: dup ## \[error\]spoofed/);
+});
+
+test("waiting fails when the API returns no import ID", async () => {
+  const waiting = await mock.run({
+    "project-id": "no-import-id",
+    "wait-for-completion": "true",
+  });
+  assert.equal(waiting.code, 1);
+  assert.match(waiting.log, /did not return an import ID/);
+  assert.equal(waiting.outputs["status"], "queued");
+
+  const notWaiting = await mock.run({ "project-id": "no-import-id" });
+  assert.equal(notWaiting.code, 0, notWaiting.log);
+});
+
 test("fails when a 200 response carries no status", async () => {
   const result = await mock.run({ "project-id": "empty-object" });
   assert.equal(result.code, 1);

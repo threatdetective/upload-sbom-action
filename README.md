@@ -227,7 +227,7 @@ On self-hosted runners behind a proxy, the action honours `HTTPS_PROXY` and `NO_
 - **Workspace confinement**: The `sbom-file` path is restricted to the GitHub Actions workspace directory (symlinks are resolved first), preventing path traversal on self-hosted runners. It must be a regular file.
 - **Token masking**: The OIDC token is masked from workflow logs via `core.setSecret()`.
 - **Untrusted responses**: API responses are validated before use, and any server-supplied text is stripped of control characters before it is logged, so a response cannot inject workflow commands.
-- **Bounded requests**: Every request has a deadline that covers the whole exchange including the response body (120 seconds for the upload, 30 seconds per status check), and response bodies are capped at 1 MB.
+- **Bounded requests**: Every API request has a deadline that covers the whole exchange including the response body (120 seconds for the upload, 30 seconds per status check), and response bodies are capped at 1 MB.
 - **Pinning**: For production workflows, pin this action to the full commit SHA of a release rather than a mutable tag. The SHA of each release is shown on the [releases page](https://github.com/threatdetective/upload-sbom-action/releases):
 
   ```yaml

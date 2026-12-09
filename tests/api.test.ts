@@ -227,6 +227,14 @@ test("retryAfterSeconds reads the body, then the header, and caps the result", (
     retryAfterSeconds(response(429, { retry_after: -1 }), 5, now),
     5,
   );
+  assert.equal(
+    retryAfterSeconds(
+      response(429, { retry_after: -1 }, { "retry-after": "45" }),
+      5,
+      now,
+    ),
+    45,
+  );
 });
 
 // --- upload ---------------------------------------------------------------

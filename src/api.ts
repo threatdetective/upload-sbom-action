@@ -230,7 +230,12 @@ export function retryAfterSeconds(
   let seconds: number | undefined;
 
   const parsed = parseJson(response.body);
-  if (isRecord(parsed) && typeof parsed.retry_after === "number") {
+  if (
+    isRecord(parsed) &&
+    typeof parsed.retry_after === "number" &&
+    Number.isFinite(parsed.retry_after) &&
+    parsed.retry_after >= 0
+  ) {
     seconds = parsed.retry_after;
   }
 

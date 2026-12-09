@@ -61,23 +61,32 @@ test("returns error statuses rather than throwing", async () => {
   assert.equal(response.body, "nope");
 });
 
-test("times out when the server never sends headers", async () => {
-  await assert.rejects(
-    httpRequest(`${base}/stalled-headers`, { timeoutMs: 200 }),
-    (error: Error) =>
-      error instanceof HttpError && /timed out after 0.2s/.test(error.message),
-  );
-});
+test(
+  "times out when the server never sends headers",
+  { timeout: 10_000 },
+  async () => {
+    await assert.rejects(
+      httpRequest(`${base}/stalled-headers`, { timeoutMs: 200 }),
+      (error: Error) =>
+        error instanceof HttpError &&
+        /timed out after 0.2s/.test(error.message),
+    );
+  },
+);
 
-test("times out when the response body stalls after the headers", async () => {
-  const started = Date.now();
-  await assert.rejects(
-    httpRequest(`${base}/stalled-body`, { timeoutMs: 300 }),
-    (error: Error) =>
-      error instanceof HttpError && /timed out/.test(error.message),
-  );
-  assert.ok(Date.now() - started < 3000, "must not wait beyond the timeout");
-});
+test(
+  "times out when the response body stalls after the headers",
+  { timeout: 10_000 },
+  async () => {
+    const started = Date.now();
+    await assert.rejects(
+      httpRequest(`${base}/stalled-body`, { timeoutMs: 300 }),
+      (error: Error) =>
+        error instanceof HttpError && /timed out/.test(error.message),
+    );
+    assert.ok(Date.now() - started < 3000, "must not wait beyond the timeout");
+  },
+);
 
 test("does not follow redirects", async () => {
   hits.length = 0;

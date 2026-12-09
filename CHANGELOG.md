@@ -9,8 +9,8 @@ used as its GitHub release notes.
 
 - **`audience` is required when `api-url` is not a `threatdetectivehq.com`
   host.** A token for the default audience is no longer sent to any other
-  server. Workflows using the default `api-url`, or any Threat Detective
-  host, are unaffected.
+  server, even if that audience is set explicitly. Workflows using the
+  default `api-url`, or any Threat Detective host, are unaffected.
 - **`project-id` must contain only letters, digits, `-` and `_`.**
 - **`poll-timeout` must be a whole number of seconds from 1 to 21600.**
   Values such as `120s` were previously read as `120` and are now rejected.
@@ -20,8 +20,9 @@ used as its GitHub release notes.
 
 - Redirects are no longer followed, so the SBOM cannot be forwarded to
   another host or to plain HTTP.
-- Text returned by the API is stripped of control characters before it is
-  logged, so a response cannot inject workflow commands.
+- Text returned by the API is stripped of control characters and legacy
+  `##[command]` markers before it is logged, so a response cannot inject
+  workflow commands.
 - API responses are validated before use.
 - The SBOM file must be a regular file and is validated through a single
   open file descriptor.

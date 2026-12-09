@@ -35,7 +35,7 @@ We will acknowledge reports within 3 business days.
   HTTPS.
 - A token minted for the default Threat Detective audience is only sent
   to a `threatdetectivehq.com` host. Any other `api-url` requires an
-  explicit `audience`, so a third-party server never receives a token it
+  explicit `audience` that is not a Threat Detective one, so a third-party server never receives a token it
   could replay against Threat Detective.
 - Redirects are never followed.
 
@@ -47,7 +47,7 @@ We will acknowledge reports within 3 business days.
 
 ### Availability
 
-- Every request has a deadline covering the whole exchange, including
+- Every API request has a deadline covering the whole exchange, including
   the response body, and response bodies are capped at 1 MB.
 
 ### Supply chain

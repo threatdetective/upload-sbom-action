@@ -21,6 +21,13 @@ test("sanitizeForLog strips other control characters and separators", () => {
   assert.equal(sanitizeForLog(`a\x00\x1b[31mb${separators}c`), "a [31mb c");
 });
 
+test("sanitizeForLog breaks up legacy ##[command] markers", () => {
+  assert.equal(
+    sanitizeForLog("ok ##[error]spoofed ##[stop-commands]x"),
+    "ok ## [error]spoofed ## [stop-commands]x",
+  );
+});
+
 test("sanitizeForLog stringifies non-strings and truncates", () => {
   assert.equal(sanitizeForLog(42), "42");
   assert.equal(sanitizeForLog(null), "null");
