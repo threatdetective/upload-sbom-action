@@ -371,6 +371,13 @@ export async function pollImport(
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
       const failed = error.status;
+      if (failed === 401 && !tokenRefreshed) {
+        // Same recovery as a readable 401 below
+        deps.info("OIDC token was rejected; requesting a fresh one...");
+        token = await options.refreshToken();
+        tokenRefreshed = true;
+        continue;
+      }
       if (
         failed !== undefined &&
         failed >= 400 &&

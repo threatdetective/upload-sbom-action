@@ -395,6 +395,26 @@ test("pollImport fails fast on a 4xx whose body could not be read", async () => 
   assert.deepEqual(h.sleeps, []);
 });
 
+test("pollImport refreshes the token once on a 401 whose body could not be read", async () => {
+  const h = harness([
+    new HttpError("Response body too large", 401),
+    response(200, { status: "completed" }),
+  ]);
+  const result = await pollImport(pollOptions, h.deps);
+  assert.equal(result.outcome, "finished");
+  assert.equal(h.calls[1]!.request.headers?.["Authorization"], "Bearer tok-2");
+
+  const again = harness([
+    new HttpError("Response body too large", 401),
+    new HttpError("Response body too large", 401),
+  ]);
+  await assert.rejects(
+    pollImport(pollOptions, again.deps),
+    /Could not check the import status \(HTTP 401\)/,
+  );
+  assert.equal(again.calls.length, 2);
+});
+
 test("pollImport retries a 5xx or 429 whose body could not be read", async () => {
   const h = harness([
     new HttpError("Response body too large", 502),
