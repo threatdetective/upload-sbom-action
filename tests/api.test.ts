@@ -466,6 +466,30 @@ test("pollImport times out and never sleeps or requests past the deadline", asyn
   );
 });
 
+test(
+  "pollImport times out when a token refresh outlasts the deadline, and ignores its late token",
+  { timeout: 10_000 },
+  async () => {
+    const h = harness([response(401), response(200, { status: "completed" })]);
+    let deliver: (token: string) => void = () => {};
+    const result = await pollImport(
+      {
+        ...pollOptions,
+        timeoutSeconds: 0.05,
+        refreshToken: () =>
+          new Promise<string>((resolve) => {
+            deliver = resolve;
+          }),
+      },
+      h.deps,
+    );
+    assert.deepEqual(result, { outcome: "timeout" });
+    deliver("tok-late");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(h.calls.length, 1);
+  },
+);
+
 test("pollImport propagates unexpected errors", async () => {
   const h = harness([new TypeError("bug")]);
   await assert.rejects(pollImport(pollOptions, h.deps), TypeError);

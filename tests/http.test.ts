@@ -26,6 +26,11 @@ before(async () => {
         res.writeHead(200);
         res.write('{"status":');
         return;
+      case "/broken-body":
+        res.writeHead(403, { "content-length": "100" });
+        res.write("partial");
+        setTimeout(() => res.destroy(), 20);
+        return;
       case "/redirect":
         res.writeHead(307, { location: `${base}/sink` });
         res.end();
@@ -82,9 +87,22 @@ test(
     await assert.rejects(
       httpRequest(`${base}/stalled-body`, { timeoutMs: 300 }),
       (error: Error) =>
-        error instanceof HttpError && /timed out/.test(error.message),
+        error instanceof HttpError &&
+        error.status === 200 &&
+        /timed out/.test(error.message),
     );
     assert.ok(Date.now() - started < 3000, "must not wait beyond the timeout");
+  },
+);
+
+test(
+  "keeps the HTTP status when the body cannot be read",
+  { timeout: 10_000 },
+  async () => {
+    await assert.rejects(
+      httpRequest(`${base}/broken-body`, { timeoutMs: 5000 }),
+      (error: Error) => error instanceof HttpError && error.status === 403,
+    );
   },
 );
 

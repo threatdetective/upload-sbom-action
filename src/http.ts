@@ -52,6 +52,9 @@ export const httpRequest: RequestFn = async (url, request) => {
   const maxBytes = request.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const controller = new AbortController();
   let timedOut = false;
+  // Known once the headers arrive, and kept on any later failure so the
+  // caller can still tell a 403 from a network blip.
+  let status: number | undefined;
   // The timer stays armed until the body has been read: clearing it once
   // the headers arrive would let a stalled body hang the job indefinitely.
   const timer = setTimeout(() => {
@@ -71,6 +74,7 @@ export const httpRequest: RequestFn = async (url, request) => {
       dispatcher: proxyDispatcher(url),
     };
     const response = await fetch(url, init as RequestInit);
+    status = response.status;
 
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location") ?? "an unknown URL";
@@ -90,10 +94,14 @@ export const httpRequest: RequestFn = async (url, request) => {
     if (timedOut) {
       throw new HttpError(
         `${method} ${url} timed out after ${request.timeoutMs / 1000}s`,
+        status,
       );
     }
     if (error instanceof HttpError) throw error;
-    throw new HttpError(`${method} ${url} failed: ${describeError(error)}`);
+    throw new HttpError(
+      `${method} ${url} failed: ${describeError(error)}`,
+      status,
+    );
   } finally {
     clearTimeout(timer);
     // Releases the connection on every early exit; a no-op after success

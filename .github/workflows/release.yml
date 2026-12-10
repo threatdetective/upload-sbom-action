@@ -20,10 +20,13 @@ on:
 
 permissions: {}
 
-# One group per stage, so drafting a release can never displace a queued
-# run that is waiting to move the major tag
+# One group for both stages, so drafting a release and moving the major tag
+# never run at the same time. queue: max keeps every waiting run, in order:
+# by default a newer run would cancel the one already waiting, and drafting
+# a release could displace the run that is waiting to move the tag.
 concurrency:
-  group: release-${{ github.event_name }}
+  group: release
+  queue: max
   cancel-in-progress: false
 
 jobs:

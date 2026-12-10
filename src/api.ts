@@ -355,6 +355,26 @@ export async function pollImport(
   const pause = (ms: number): Promise<void> =>
     deps.sleep(Math.max(0, Math.min(ms, deadline - deps.now())));
 
+  // core.getIDToken takes no deadline of its own, so the refresh is raced
+  // against what is left of the poll. A token that arrives after that is
+  // never used: the poll has already returned.
+  const refreshToken = async (): Promise<string | null> => {
+    const remaining = deadline - deps.now();
+    if (remaining <= 0) return null;
+    const refresh = options.refreshToken();
+    let timer: NodeJS.Timeout | undefined;
+    const expired = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), remaining);
+    });
+    try {
+      return await Promise.race([refresh, expired]);
+    } finally {
+      clearTimeout(timer);
+      // A refresh that fails after losing the race has nobody to report to
+      refresh.catch(() => {});
+    }
+  };
+
   let token = options.token;
   let tokenRefreshed = false;
 
@@ -374,7 +394,9 @@ export async function pollImport(
       if (failed === 401 && !tokenRefreshed) {
         // Same recovery as a readable 401 below
         deps.info("OIDC token was rejected; requesting a fresh one...");
-        token = await options.refreshToken();
+        const fresh = await refreshToken();
+        if (fresh === null) return { outcome: "timeout" };
+        token = fresh;
         tokenRefreshed = true;
         continue;
       }
@@ -402,7 +424,9 @@ export async function pollImport(
     if (response.status === 401 && !tokenRefreshed) {
       // The token outlives a short poll but not a long one
       deps.info("OIDC token was rejected; requesting a fresh one...");
-      token = await options.refreshToken();
+      const fresh = await refreshToken();
+      if (fresh === null) return { outcome: "timeout" };
+      token = fresh;
       tokenRefreshed = true;
       continue;
     }

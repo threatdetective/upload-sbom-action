@@ -32266,6 +32266,27 @@ async function pollImport(options, deps) {
     const url = `${projectUrl(options.apiUrl, options.projectId)}/imports/${encodeURIComponent(options.importId)}`;
     const deadline = deps.now() + options.timeoutSeconds * 1000;
     const pause = (ms) => deps.sleep(Math.max(0, Math.min(ms, deadline - deps.now())));
+    // core.getIDToken takes no deadline of its own, so the refresh is raced
+    // against what is left of the poll. A token that arrives after that is
+    // never used: the poll has already returned.
+    const refreshToken = async () => {
+        const remaining = deadline - deps.now();
+        if (remaining <= 0)
+            return null;
+        const refresh = options.refreshToken();
+        let timer;
+        const expired = new Promise((resolve) => {
+            timer = setTimeout(() => resolve(null), remaining);
+        });
+        try {
+            return await Promise.race([refresh, expired]);
+        }
+        finally {
+            clearTimeout(timer);
+            // A refresh that fails after losing the race has nobody to report to
+            refresh.catch(() => { });
+        }
+    };
     let token = options.token;
     let tokenRefreshed = false;
     for (;;) {
@@ -32286,7 +32307,10 @@ async function pollImport(options, deps) {
             if (failed === 401 && !tokenRefreshed) {
                 // Same recovery as a readable 401 below
                 deps.info("OIDC token was rejected; requesting a fresh one...");
-                token = await options.refreshToken();
+                const fresh = await refreshToken();
+                if (fresh === null)
+                    return { outcome: "timeout" };
+                token = fresh;
                 tokenRefreshed = true;
                 continue;
             }
@@ -32309,7 +32333,10 @@ async function pollImport(options, deps) {
         if (response.status === 401 && !tokenRefreshed) {
             // The token outlives a short poll but not a long one
             deps.info("OIDC token was rejected; requesting a fresh one...");
-            token = await options.refreshToken();
+            const fresh = await refreshToken();
+            if (fresh === null)
+                return { outcome: "timeout" };
+            token = fresh;
             tokenRefreshed = true;
             continue;
         }
@@ -32385,6 +32412,9 @@ const httpRequest = async (url, request) => {
     const maxBytes = request.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
     const controller = new AbortController();
     let timedOut = false;
+    // Known once the headers arrive, and kept on any later failure so the
+    // caller can still tell a 403 from a network blip.
+    let status;
     // The timer stays armed until the body has been read: clearing it once
     // the headers arrive would let a stalled body hang the job indefinitely.
     const timer = setTimeout(() => {
@@ -32403,6 +32433,7 @@ const httpRequest = async (url, request) => {
             dispatcher: proxyDispatcher(url),
         };
         const response = await fetch(url, init);
+        status = response.status;
         if (response.status >= 300 && response.status < 400) {
             const location = response.headers.get("location") ?? "an unknown URL";
             throw new HttpError(`${method} ${url} was redirected (HTTP ${response.status}) to ` +
@@ -32417,11 +32448,11 @@ const httpRequest = async (url, request) => {
     }
     catch (error) {
         if (timedOut) {
-            throw new HttpError(`${method} ${url} timed out after ${request.timeoutMs / 1000}s`);
+            throw new HttpError(`${method} ${url} timed out after ${request.timeoutMs / 1000}s`, status);
         }
         if (error instanceof HttpError)
             throw error;
-        throw new HttpError(`${method} ${url} failed: ${(0, text_1.describeError)(error)}`);
+        throw new HttpError(`${method} ${url} failed: ${(0, text_1.describeError)(error)}`, status);
     }
     finally {
         clearTimeout(timer);
