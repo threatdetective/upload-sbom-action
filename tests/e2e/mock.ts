@@ -96,6 +96,7 @@ export class MockEnvironment {
   readonly sinkRequests: string[] = [];
   readonly proxyConnects: string[] = [];
   tokenRequests = 0;
+  tokenAudiences: (string | null)[] = [];
 
   apiPort = 0;
   private oidcPort = 0;
@@ -153,6 +154,9 @@ export class MockEnvironment {
 
     const oidc = http.createServer((req, res) => {
       this.tokenRequests++;
+      this.tokenAudiences.push(
+        new URL(req.url ?? "/", "http://oidc").searchParams.get("audience"),
+      );
       json(res, 200, { value: `e2e.oidc.token-${this.tokenRequests}` });
     });
     this.oidcPort = await listen(oidc);
@@ -221,6 +225,7 @@ export class MockEnvironment {
     this.proxyConnects.length = 0;
     this.uploadAttempts.clear();
     this.tokenRequests = 0;
+    this.tokenAudiences = [];
   }
 
   get apiUrl(): string {

@@ -32458,7 +32458,7 @@ async function readBody(response, maxBytes) {
 "use strict";
 
 Object.defineProperty(exports, "__esModule", ({ value: true }));
-exports.MAX_POLL_TIMEOUT_SECONDS = exports.DEFAULT_POLL_TIMEOUT_SECONDS = exports.DEFAULT_AUDIENCE = exports.DEFAULT_API_URL = void 0;
+exports.MAX_POLL_TIMEOUT_SECONDS = exports.DEFAULT_POLL_TIMEOUT_SECONDS = exports.DEFAULT_API_URL = void 0;
 exports.readInputs = readInputs;
 exports.parseProjectId = parseProjectId;
 exports.parseApiUrl = parseApiUrl;
@@ -32468,7 +32468,6 @@ exports.parsePollTimeout = parsePollTimeout;
 exports.parseBoolean = parseBoolean;
 const text_1 = __nccwpck_require__(8992);
 exports.DEFAULT_API_URL = "https://eu.threatdetectivehq.com";
-exports.DEFAULT_AUDIENCE = "https://eu.threatdetectivehq.com";
 exports.DEFAULT_POLL_TIMEOUT_SECONDS = 120;
 // GitHub-hosted jobs are limited to six hours
 exports.MAX_POLL_TIMEOUT_SECONDS = 6 * 60 * 60;
@@ -32541,8 +32540,6 @@ function isThreatDetectiveHost(hostname) {
         host.endsWith(`.${THREAT_DETECTIVE_DOMAIN}`));
 }
 function isThreatDetectiveAudience(audience) {
-    if (audience === exports.DEFAULT_AUDIENCE)
-        return true;
     try {
         return isThreatDetectiveHost(new URL(audience).hostname);
     }
@@ -32551,28 +32548,25 @@ function isThreatDetectiveAudience(audience) {
     }
 }
 /**
- * Chooses the OIDC audience. A token minted for the default Threat Detective
- * audience is only ever sent to a Threat Detective host: any other server
- * that received it could replay it against Threat Detective until it
- * expires. Pointing api-url elsewhere therefore requires an explicit
- * audience, and that audience may not be a Threat Detective one.
+ * Chooses the OIDC audience. Threat Detective expects the base URL of the
+ * instance the upload goes to, so by default the token is requested for the
+ * origin of api-url. A token is then only ever valid at the server it is
+ * sent to, whatever api-url points at.
+ *
+ * The deprecated audience input still wins when set, with one exception: a
+ * Threat Detective audience is never combined with another host, because
+ * that server could replay the token against Threat Detective.
  */
 function resolveAudience(raw, apiUrl) {
-    const hostname = new URL(apiUrl).hostname;
-    const trustedHost = isThreatDetectiveHost(hostname);
-    if (raw) {
-        if (!trustedHost && isThreatDetectiveAudience(raw)) {
-            throw new text_1.ActionError(`The audience "${raw}" belongs to Threat Detective, but api-url ` +
-                `(${hostname}) is not a Threat Detective host. Refusing to send ` +
-                "that token to another server.");
-        }
-        return raw;
+    const url = new URL(apiUrl);
+    if (!raw)
+        return url.origin;
+    if (!isThreatDetectiveHost(url.hostname) && isThreatDetectiveAudience(raw)) {
+        throw new text_1.ActionError(`The audience "${raw}" belongs to Threat Detective, but api-url ` +
+            `(${url.hostname}) is not a Threat Detective host. Refusing to send ` +
+            "that token to another server.");
     }
-    if (trustedHost)
-        return exports.DEFAULT_AUDIENCE;
-    throw new text_1.ActionError(`The audience input is required when api-url (${hostname}) is not a ` +
-        "Threat Detective host. Set audience to the value configured in the " +
-        "trust policy of that server.");
+    return raw;
 }
 function parsePollTimeout(raw) {
     if (!raw)

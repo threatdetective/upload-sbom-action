@@ -46,6 +46,17 @@ test("uploads the SBOM and reports the queued import", async () => {
   assert.match(upload.body, /name="version"\r\n\r\n1\.0\.0/);
 });
 
+test("requests the token for the origin of api-url by default", async () => {
+  const derived = await mock.run({ "project-id": "happy", audience: "" });
+  assert.equal(derived.code, 0, derived.log);
+  const explicit = await mock.run({ "project-id": "happy" });
+  assert.equal(explicit.code, 0, explicit.log);
+  assert.deepEqual(mock.tokenAudiences, [
+    new URL(mock.apiUrl).origin,
+    "https://td.e2e.test",
+  ]);
+});
+
 test("never prints the OIDC token", async () => {
   const result = await mock.run({ "project-id": "happy" });
   const withoutMask = result.log.replace(/^::add-mask::.*$/gm, "");
@@ -265,9 +276,9 @@ test("rejects unsafe inputs before requesting a token", async (t) => {
       /project-id may only contain/,
     ],
     [
-      "non-TD host without audience",
-      { "project-id": "happy", audience: "" },
-      /audience input is required/,
+      "Threat Detective audience for another host",
+      { "project-id": "happy", audience: "https://eu.threatdetectivehq.com" },
+      /Refusing to send/,
     ],
     [
       "malformed poll-timeout",

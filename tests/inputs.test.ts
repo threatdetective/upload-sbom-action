@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   DEFAULT_API_URL,
-  DEFAULT_AUDIENCE,
   isThreatDetectiveHost,
   parseApiUrl,
   parseBoolean,
@@ -26,7 +25,7 @@ test("readInputs applies defaults when optional inputs are empty", () => {
     projectId: "2",
     sbomFile: "sbom.json",
     apiUrl: DEFAULT_API_URL,
-    audience: DEFAULT_AUDIENCE,
+    audience: DEFAULT_API_URL,
     softwareItemName: "",
     version: "",
     autoCreate: true,
@@ -99,26 +98,40 @@ test("isThreatDetectiveHost matches the domain and its subdomains only", () => {
   );
 });
 
-test("resolveAudience only defaults for Threat Detective hosts", () => {
+test("resolveAudience defaults to the origin of api-url", () => {
+  // Unchanged for the default instance
   assert.equal(
-    resolveAudience("", "https://eu.threatdetectivehq.com"),
-    DEFAULT_AUDIENCE,
+    resolveAudience("", DEFAULT_API_URL),
+    "https://eu.threatdetectivehq.com",
   );
   assert.equal(
     resolveAudience("", "https://us.threatdetectivehq.com"),
-    DEFAULT_AUDIENCE,
+    "https://us.threatdetectivehq.com",
   );
+  // Scheme, host and port only: no path, no trailing slash
+  assert.equal(
+    resolveAudience("", "https://td.internal.example:8443/threat/detective"),
+    "https://td.internal.example:8443",
+  );
+});
+
+test("resolveAudience lets an explicit audience win", () => {
   assert.equal(
     resolveAudience("custom", "https://td.internal.example"),
     "custom",
   );
-  assert.throws(
-    () => resolveAudience("", "https://td.internal.example"),
-    /audience input is required/,
+  assert.equal(
+    resolveAudience(
+      "https://eu.threatdetectivehq.com",
+      "https://us.threatdetectivehq.com",
+    ),
+    "https://eu.threatdetectivehq.com",
   );
-  // Naming a Threat Detective audience explicitly does not get round it
+});
+
+test("resolveAudience never pairs a Threat Detective audience with another host", () => {
   for (const audience of [
-    DEFAULT_AUDIENCE,
+    "https://eu.threatdetectivehq.com",
     "https://us.threatdetectivehq.com/",
   ]) {
     assert.throws(
@@ -126,13 +139,6 @@ test("resolveAudience only defaults for Threat Detective hosts", () => {
       /Refusing to send/,
     );
   }
-  assert.equal(
-    resolveAudience(
-      "https://us.threatdetectivehq.com",
-      "https://us.threatdetectivehq.com",
-    ),
-    "https://us.threatdetectivehq.com",
-  );
 });
 
 test("parsePollTimeout accepts whole seconds in range only", () => {

@@ -27,8 +27,9 @@ inputs:
     required: false
     default: 'true'
   audience:
-    description: 'OIDC audience claim. Defaults to https://eu.threatdetectivehq.com; required when api-url is not a Threat Detective host'
+    description: 'Deprecated. OIDC audience claim; defaults to the origin of api-url, which is what Threat Detective expects'
     required: false
+    deprecationMessage: 'The audience input is deprecated and will be removed in v2. The audience now defaults to the origin of api-url; remove this input.'
   wait-for-completion:
     description: 'Poll the import status until processing completes'
     required: false

@@ -7,10 +7,14 @@ used as its GitHub release notes.
 
 ### Action required for some workflows
 
-- **`audience` is required when `api-url` is not a `threatdetectivehq.com`
-  host.** A token for the default audience is no longer sent to any other
-  server, even if that audience is set explicitly. Workflows using the
-  default `api-url`, or any Threat Detective host, are unaffected.
+- **The default `audience` is now the origin of `api-url`** rather than
+  always `https://eu.threatdetectivehq.com`. With the default `api-url`
+  nothing changes. With another `api-url` the token is requested for that
+  server, which is the audience Threat Detective expects (#19).
+- **The `audience` input is deprecated** and will be removed in `v2`.
+  Workflows that set it keep working, with one exception: a Threat
+  Detective audience is refused when `api-url` is not a
+  `threatdetectivehq.com` host.
 - **`project-id` must contain only letters, digits, `-` and `_`.**
 - **`poll-timeout` must be a whole number of seconds from 1 to 21600.**
   Values such as `120s` were previously read as `120` and are now rejected.

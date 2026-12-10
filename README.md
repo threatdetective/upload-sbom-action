@@ -39,7 +39,7 @@ A GitHub Action that uploads a [CycloneDX](https://cyclonedx.org/) SBOM to [Thre
 | `software-item-name` | No | _(from SBOM)_ | Override the target software item name |
 | `version` | No | _(from SBOM)_ | Override the version label |
 | `auto-create` | No | `true` | Create the software item if it does not exist |
-| `audience` | No | `https://eu.threatdetectivehq.com` | OIDC audience claim (must match your trust policy). Required when `api-url` is not a `threatdetectivehq.com` host |
+| `audience` | No | _(origin of `api-url`)_ | **Deprecated; will be removed in `v2`.** OIDC audience claim. Threat Detective expects the origin of `api-url`, which is the default, so leave this unset |
 | `wait-for-completion` | No | `false` | Poll the import status until processing completes |
 | `poll-timeout` | No | `120` | Maximum seconds to wait for import completion (1–21600) |
 
@@ -194,11 +194,11 @@ jobs:
 | No trust policy matches this token | No matching trust policy | Create one at Project → Settings → CI/CD Integrations |
 | The matching trust policy is disabled | Policy exists but is disabled | Enable it in your project settings |
 | Repository not allowed | Subject filter mismatch | Update the subject filter to include your repository (e.g. `repo:org/repo:*`) |
-| OIDC audience does not match | Audience mismatch | Set the `audience` input to match your trust policy's audience value |
+| OIDC audience does not match | Audience mismatch | Remove the `audience` input so the action uses the origin of `api-url`, and check `api-url` points at your Threat Detective instance |
 | OIDC token has expired | Token expired before upload | The token is requested when the action starts, so this usually means a clock or network problem; re-run the job |
 | Invalid SBOM | Bad file format | Ensure the file is valid CycloneDX JSON with `bomFormat: "CycloneDX"`. The server's explanation is shown after the error |
 | Rate limit exceeded | Too many uploads | The action retries twice before failing. Stagger your CI pipelines or reduce upload frequency |
-| The audience input is required | `api-url` is not a Threat Detective host | Set `audience` to the value in that server's trust policy |
+| Refusing to send that token to another server | `audience` names Threat Detective but `api-url` is another host | Remove the `audience` input |
 | Upload failed: … was redirected | `api-url` points at a URL that redirects | Use the final HTTPS URL; redirects are never followed |
 | Upload failed: … fetch failed: … | Network, DNS, TLS or proxy problem | The text after `fetch failed:` is the cause. Behind a proxy, set `HTTPS_PROXY` on the runner |
 | Could not check the import status | The upload worked but the status check was refused | Check the trust policy; the import result is in the Threat Detective dashboard |
@@ -222,7 +222,7 @@ On self-hosted runners behind a proxy, the action honours `HTTPS_PROXY` and `NO_
 ## Security
 
 - **HTTPS only**: The `api-url` input must use HTTPS, and may not contain credentials or a query string. The action refuses to send OIDC tokens over plaintext HTTP.
-- **Token bound to its destination**: A token minted for the default Threat Detective audience is only sent to a `threatdetectivehq.com` host. Pointing `api-url` anywhere else requires an explicit `audience`, and logs a warning.
+- **Token bound to its destination**: The token is requested for the origin of `api-url`, so it is only valid at the server it is sent to. A Threat Detective audience set through the deprecated `audience` input is refused for any other host. Pointing `api-url` away from `threatdetectivehq.com` logs a warning.
 - **No redirects**: Redirects are never followed, so neither the token nor the SBOM can be forwarded to another host.
 - **Workspace confinement**: The `sbom-file` path is restricted to the GitHub Actions workspace directory (symlinks are resolved first), preventing path traversal on self-hosted runners. It must be a regular file.
 - **Token masking**: The OIDC token is masked from workflow logs via `core.setSecret()`.

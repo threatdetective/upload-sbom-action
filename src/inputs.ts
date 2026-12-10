@@ -1,7 +1,6 @@
 import { ActionError } from "./text";
 
 export const DEFAULT_API_URL = "https://eu.threatdetectivehq.com";
-export const DEFAULT_AUDIENCE = "https://eu.threatdetectivehq.com";
 export const DEFAULT_POLL_TIMEOUT_SECONDS = 120;
 // GitHub-hosted jobs are limited to six hours
 export const MAX_POLL_TIMEOUT_SECONDS = 6 * 60 * 60;
@@ -106,7 +105,6 @@ export function isThreatDetectiveHost(hostname: string): boolean {
 }
 
 function isThreatDetectiveAudience(audience: string): boolean {
-  if (audience === DEFAULT_AUDIENCE) return true;
   try {
     return isThreatDetectiveHost(new URL(audience).hostname);
   } catch {
@@ -115,31 +113,26 @@ function isThreatDetectiveAudience(audience: string): boolean {
 }
 
 /**
- * Chooses the OIDC audience. A token minted for the default Threat Detective
- * audience is only ever sent to a Threat Detective host: any other server
- * that received it could replay it against Threat Detective until it
- * expires. Pointing api-url elsewhere therefore requires an explicit
- * audience, and that audience may not be a Threat Detective one.
+ * Chooses the OIDC audience. Threat Detective expects the base URL of the
+ * instance the upload goes to, so by default the token is requested for the
+ * origin of api-url. A token is then only ever valid at the server it is
+ * sent to, whatever api-url points at.
+ *
+ * The deprecated audience input still wins when set, with one exception: a
+ * Threat Detective audience is never combined with another host, because
+ * that server could replay the token against Threat Detective.
  */
 export function resolveAudience(raw: string, apiUrl: string): string {
-  const hostname = new URL(apiUrl).hostname;
-  const trustedHost = isThreatDetectiveHost(hostname);
-  if (raw) {
-    if (!trustedHost && isThreatDetectiveAudience(raw)) {
-      throw new ActionError(
-        `The audience "${raw}" belongs to Threat Detective, but api-url ` +
-          `(${hostname}) is not a Threat Detective host. Refusing to send ` +
-          "that token to another server.",
-      );
-    }
-    return raw;
+  const url = new URL(apiUrl);
+  if (!raw) return url.origin;
+  if (!isThreatDetectiveHost(url.hostname) && isThreatDetectiveAudience(raw)) {
+    throw new ActionError(
+      `The audience "${raw}" belongs to Threat Detective, but api-url ` +
+        `(${url.hostname}) is not a Threat Detective host. Refusing to send ` +
+        "that token to another server.",
+    );
   }
-  if (trustedHost) return DEFAULT_AUDIENCE;
-  throw new ActionError(
-    `The audience input is required when api-url (${hostname}) is not a ` +
-      "Threat Detective host. Set audience to the value configured in the " +
-      "trust policy of that server.",
-  );
+  return raw;
 }
 
 export function parsePollTimeout(raw: string): number {

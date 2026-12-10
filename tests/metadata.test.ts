@@ -34,11 +34,12 @@ test("the defaults in action.yml are accepted by the code", () => {
   assert.equal(inputs.pollTimeoutSeconds, 120);
 });
 
-test("audience has no default in action.yml", () => {
-  // A default here would make "not set" indistinguishable from "set", and
-  // the action could no longer refuse to send a Threat Detective token to
-  // another host.
+test("audience has no default in action.yml and is marked deprecated", () => {
+  // The default is derived from api-url in code. A default here would pin
+  // the audience to one instance whatever api-url says.
   assert.equal(readActionInputs()["audience"]?.default, undefined);
+  const action = fs.readFileSync(path.join(root, "action.yml"), "utf8");
+  assert.match(action, /audience:\n(?: {4}.*\n)* {4}deprecationMessage: /);
 });
 
 test("action.yml runs the committed bundle on a supported runtime", () => {
