@@ -92,6 +92,27 @@ test("requestIdToken does not retry a refusal", async () => {
   assert.equal(h.calls.length, 1);
 });
 
+test("requestIdToken does not retry a redirect or a refusal with an unreadable body", async () => {
+  for (const failure of [
+    new HttpError("GET x was redirected (HTTP 307)", 307),
+    new HttpError("Response body (HTTP 403) exceeded the limit", 403),
+  ]) {
+    const h = harness([failure]);
+    await assert.rejects(
+      requestIdToken("aud", h.deps, env),
+      (error: Error) => error.message === failure.message,
+    );
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.sleeps, []);
+  }
+  // but a 5xx whose body broke off is still worth another attempt
+  const h = harness([
+    new HttpError("GET x failed: terminated", 502),
+    ok({ value: "jwt" }),
+  ]);
+  assert.equal(await requestIdToken("aud", h.deps, env), "jwt");
+});
+
 test("requestIdToken rejects a response without a token and does not echo it", async () => {
   for (const body of ['{"value":""}', '{"token":"secret-ish"}', "secret-ish"]) {
     const h = harness([ok(body)]);

@@ -132,6 +132,7 @@ test("does not follow redirects", async () => {
     httpRequest(`${base}/redirect`, { method: "POST", timeoutMs: 5000 }),
     (error: Error) =>
       error instanceof HttpError &&
+      error.status === 307 &&
       /was redirected \(HTTP 307\)/.test(error.message),
   );
   assert.deepEqual(hits, ["/redirect"]);

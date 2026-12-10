@@ -32329,6 +32329,13 @@ async function pollImport(options, deps) {
         try {
             return await Promise.race([refresh, expired]);
         }
+        catch (error) {
+            // The first token was issued, so this is not a permissions problem,
+            // and the upload it authorised has already gone through
+            throw new text_1.ActionError("Could not renew the OIDC token while waiting for the import: " +
+                `${(0, text_1.describeError)(error)}. The SBOM was uploaded; check the Threat ` +
+                "Detective dashboard for the import result.");
+        }
         finally {
             clearTimeout(timer);
             // A refresh that fails after losing the race has nobody to report to
@@ -32491,7 +32498,7 @@ const httpRequest = async (url, request) => {
             const location = response.headers.get("location") ?? "an unknown URL";
             throw new HttpError(`${method} ${url} was redirected (HTTP ${response.status}) to ` +
                 `${(0, text_1.sanitizeForLog)(location, 200)}. Redirects are not followed; ` +
-                "check the api-url input.");
+                "check the api-url input.", response.status);
         }
         return {
             status: response.status,
@@ -32734,14 +32741,17 @@ async function requestIdToken(audience, deps, env, signal) {
                 return parseToken(response.body);
             }
             failure = `HTTP ${response.status}: ${(0, text_1.sanitizeForLog)(response.body, 200)}`;
-            // Anything but "try again later" will fail the same way next time
-            if (response.status < 500 && response.status !== 429) {
+            if (!retryable(response.status))
                 throw new Error(failure);
-            }
         }
         catch (error) {
             if (!(error instanceof http_1.HttpError))
                 throw error;
+            // A redirect, or a refusal whose body could not be read, is as
+            // final as one that could
+            if (error.status !== undefined && !retryable(error.status)) {
+                throw new Error(error.message);
+            }
             failure = error.message;
         }
         if (attempt >= exports.MAX_TOKEN_ATTEMPTS || signal?.aborted) {
@@ -32749,6 +32759,10 @@ async function requestIdToken(audience, deps, env, signal) {
         }
         await deps.sleep(1000 * attempt);
     }
+}
+/** Only "try again later" can turn out differently on another attempt. */
+function retryable(status) {
+    return status === 408 || status === 429 || status >= 500;
 }
 function parseToken(body) {
     let parsed;
@@ -32838,11 +32852,14 @@ async function run() {
             : `Unexpected error: ${(0, text_1.describeError)(error)}`);
     }
 }
-async function requestToken(audience, signal) {
+async function mintToken(audience, signal) {
+    const token = await (0, oidc_1.requestIdToken)(audience, deps, process.env, signal);
+    core.setSecret(token);
+    return token;
+}
+async function requestToken(audience) {
     try {
-        const token = await (0, oidc_1.requestIdToken)(audience, deps, process.env, signal);
-        core.setSecret(token);
-        return token;
+        return await mintToken(audience);
     }
     catch (error) {
         throw new text_1.ActionError("Failed to acquire OIDC token. Ensure your workflow has:\n\n" +
@@ -32919,7 +32936,7 @@ async function uploadAndReport() {
             projectId: inputs.projectId,
             importId,
             token,
-            refreshToken: (signal) => requestToken(inputs.audience, signal),
+            refreshToken: (signal) => mintToken(inputs.audience, signal),
             timeoutSeconds: inputs.pollTimeoutSeconds,
         }, deps));
         if (result.outcome === "finished") {

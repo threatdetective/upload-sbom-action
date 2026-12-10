@@ -41,14 +41,18 @@ export async function run(): Promise<void> {
   }
 }
 
-async function requestToken(
+async function mintToken(
   audience: string,
   signal?: AbortSignal,
 ): Promise<string> {
+  const token = await requestIdToken(audience, deps, process.env, signal);
+  core.setSecret(token);
+  return token;
+}
+
+async function requestToken(audience: string): Promise<string> {
   try {
-    const token = await requestIdToken(audience, deps, process.env, signal);
-    core.setSecret(token);
-    return token;
+    return await mintToken(audience);
   } catch (error) {
     throw new ActionError(
       "Failed to acquire OIDC token. Ensure your workflow has:\n\n" +
@@ -148,7 +152,7 @@ async function uploadAndReport(): Promise<void> {
           projectId: inputs.projectId,
           importId,
           token,
-          refreshToken: (signal) => requestToken(inputs.audience, signal),
+          refreshToken: (signal) => mintToken(inputs.audience, signal),
           timeoutSeconds: inputs.pollTimeoutSeconds,
         },
         deps,

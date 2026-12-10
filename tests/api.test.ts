@@ -407,6 +407,27 @@ test("pollImport does not cancel a refresh that finishes in time", async () => {
   assert.equal(refreshSignal?.aborted, false);
 });
 
+test("pollImport reports a failed token renewal as one, after a successful upload", async () => {
+  const h = harness([response(401)]);
+  await assert.rejects(
+    pollImport(
+      {
+        ...pollOptions,
+        refreshToken: async () => {
+          throw new Error("HTTP 503: unavailable");
+        },
+      },
+      h.deps,
+    ),
+    (error: Error) =>
+      error instanceof ActionError &&
+      /Could not renew the OIDC token.*HTTP 503: unavailable\. The SBOM was uploaded/.test(
+        error.message,
+      ) &&
+      !/id-token: write/.test(error.message),
+  );
+});
+
 test("pollImport refreshes the token once on 401 and carries on", async () => {
   const h = harness([
     response(401, { error: "token_expired" }),

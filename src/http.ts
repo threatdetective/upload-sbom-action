@@ -87,6 +87,7 @@ export const httpRequest: RequestFn = async (url, request) => {
         `${method} ${url} was redirected (HTTP ${response.status}) to ` +
           `${sanitizeForLog(location, 200)}. Redirects are not followed; ` +
           "check the api-url input.",
+        response.status,
       );
     }
 

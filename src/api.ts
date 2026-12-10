@@ -1,6 +1,6 @@
 import { HttpError, HttpResponse, RequestFn } from "./http";
 import { SbomFile } from "./sbom";
-import { ActionError, sanitizeForLog } from "./text";
+import { ActionError, describeError, sanitizeForLog } from "./text";
 
 export const UPLOAD_TIMEOUT_MS = 120_000;
 export const POLL_REQUEST_TIMEOUT_MS = 30_000;
@@ -419,6 +419,14 @@ export async function pollImport(
     const refresh = options.refreshToken(controller.signal);
     try {
       return await Promise.race([refresh, expired]);
+    } catch (error) {
+      // The first token was issued, so this is not a permissions problem,
+      // and the upload it authorised has already gone through
+      throw new ActionError(
+        "Could not renew the OIDC token while waiting for the import: " +
+          `${describeError(error)}. The SBOM was uploaded; check the Threat ` +
+          "Detective dashboard for the import result.",
+      );
     } finally {
       clearTimeout(timer);
       // A refresh that fails after losing the race has nobody to report to

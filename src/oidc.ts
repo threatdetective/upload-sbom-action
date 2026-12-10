@@ -64,12 +64,14 @@ export async function requestIdToken(
         return parseToken(response.body);
       }
       failure = `HTTP ${response.status}: ${sanitizeForLog(response.body, 200)}`;
-      // Anything but "try again later" will fail the same way next time
-      if (response.status < 500 && response.status !== 429) {
-        throw new Error(failure);
-      }
+      if (!retryable(response.status)) throw new Error(failure);
     } catch (error) {
       if (!(error instanceof HttpError)) throw error;
+      // A redirect, or a refusal whose body could not be read, is as
+      // final as one that could
+      if (error.status !== undefined && !retryable(error.status)) {
+        throw new Error(error.message);
+      }
       failure = error.message;
     }
 
@@ -78,6 +80,11 @@ export async function requestIdToken(
     }
     await deps.sleep(1000 * attempt);
   }
+}
+
+/** Only "try again later" can turn out differently on another attempt. */
+function retryable(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
 }
 
 function parseToken(body: string): string {
