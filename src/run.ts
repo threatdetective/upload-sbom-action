@@ -8,6 +8,7 @@ import {
 } from "./api";
 import { httpRequest } from "./http";
 import { isThreatDetectiveHost, readInputs } from "./inputs";
+import { requestIdToken } from "./oidc";
 import { readSbomFile } from "./sbom";
 import { FinalState, writeSummary } from "./summary";
 import {
@@ -40,9 +41,12 @@ export async function run(): Promise<void> {
   }
 }
 
-async function requestToken(audience: string): Promise<string> {
+async function requestToken(
+  audience: string,
+  signal?: AbortSignal,
+): Promise<string> {
   try {
-    const token = await core.getIDToken(audience);
+    const token = await requestIdToken(audience, deps, process.env, signal);
     core.setSecret(token);
     return token;
   } catch (error) {
@@ -144,7 +148,7 @@ async function uploadAndReport(): Promise<void> {
           projectId: inputs.projectId,
           importId,
           token,
-          refreshToken: () => requestToken(inputs.audience),
+          refreshToken: (signal) => requestToken(inputs.audience, signal),
           timeoutSeconds: inputs.pollTimeoutSeconds,
         },
         deps,

@@ -7,7 +7,7 @@ A GitHub Action that uploads a [CycloneDX](https://cyclonedx.org/) SBOM to [Thre
 
 ## Prerequisites
 
-1. **Create a trust policy** in your Threat Detective project at **Project → Settings → CI/CD Integrations**. Select "GitHub Actions" as the provider and configure the subject filter to match your repository.
+1. **Set up a CI integration** in your Threat Detective project at **Project → Settings → CI integrations**. Select "GitHub Actions" as the provider and configure the subject filter to match your repository.
 
 2. **Grant OIDC permissions** in your workflow:
 
@@ -33,7 +33,7 @@ A GitHub Action that uploads a [CycloneDX](https://cyclonedx.org/) SBOM to [Thre
 
 | Input | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `project-id` | Yes | — | Threat Detective project ID (letters, digits, `-` and `_` only) |
+| `project-id` | Yes | — | Numeric ID of your Threat Detective project |
 | `sbom-file` | Yes | — | Path to CycloneDX JSON SBOM file, inside the workspace (max 50 MB) |
 | `api-url` | No | `https://eu.threatdetectivehq.com` | Threat Detective API base URL (must be HTTPS) |
 | `software-item-name` | No | _(from SBOM)_ | Override the target software item name |
@@ -191,7 +191,7 @@ jobs:
 | Error | Cause | Fix |
 |-------|-------|-----|
 | Failed to acquire OIDC token | Missing workflow permission | Add `permissions: id-token: write` to your workflow or job |
-| No trust policy matches this token | No matching trust policy | Create one at Project → Settings → CI/CD Integrations |
+| No trust policy matches this token | No matching trust policy | Create one at Project → Settings → CI integrations |
 | The matching trust policy is disabled | Policy exists but is disabled | Enable it in your project settings |
 | Repository not allowed | Subject filter mismatch | Update the subject filter to include your repository (e.g. `repo:org/repo:*`) |
 | OIDC audience does not match | Audience mismatch | Remove the `audience` input so the action uses the origin of `api-url`, and check `api-url` points at your Threat Detective instance |
@@ -202,12 +202,14 @@ jobs:
 | Upload failed: … was redirected | `api-url` points at a URL that redirects | Use the final HTTPS URL; redirects are never followed |
 | Upload failed: … fetch failed: … | Network, DNS, TLS or proxy problem | The text after `fetch failed:` is the cause. Behind a proxy, set `HTTPS_PROXY` on the runner |
 | Could not check the import status | The upload worked but the status check was refused | Check the trust policy; the import result is in the Threat Detective dashboard |
-| Project not found | Wrong project ID | Check `project-id` matches your Threat Detective project |
+| Threat Detective rejected the credentials (HTTP 401) | The token was not accepted. The API gives no further reason | Check in this order: the audience (remove the `audience` input and make sure `api-url` is your instance), then `project-id`, then that a CI integration exists for this repository at Project → Settings → CI integrations |
+| Upload failed (HTTP 403), ending in a code such as `(pull_request_run)` or `(ref_not_protected)` | The CI integration trusts this repository but does not accept this run | The message says why and what to change: for example run the upload from a protected branch or tag, use the environment the integration names, or ask an organisation admin to change "Which runs may upload" |
+| project-id must be the numeric ID | `project-id` is not a number | Use the project's numeric ID |
 
 ## How It Works
 
 1. The action validates its inputs and reads the SBOM file. Nothing is requested from GitHub or sent anywhere until this passes.
-2. It requests a short-lived OIDC JWT from GitHub's identity provider using `@actions/core.getIDToken()`.
+2. It requests a short-lived OIDC JWT from the runner's token endpoint, for the origin of `api-url`. This is the request `@actions/core.getIDToken()` makes, made directly so that it can be given a deadline and cancelled.
 3. It uploads the SBOM file to the Threat Detective API with the JWT as a Bearer token. An upload the server reports it was too busy to accept (HTTP 429 or 503) is retried up to twice.
 4. Threat Detective verifies the JWT signature against GitHub's JWKS endpoint and checks it against your trust policy (audience, subject filter, claim conditions).
 5. If `wait-for-completion` is enabled, the action polls the import status endpoint until processing completes or the timeout is reached. If the token expires during a long wait, a fresh one is requested.

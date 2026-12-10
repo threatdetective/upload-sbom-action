@@ -6,7 +6,7 @@ export const DEFAULT_POLL_TIMEOUT_SECONDS = 120;
 export const MAX_POLL_TIMEOUT_SECONDS = 6 * 60 * 60;
 
 const THREAT_DETECTIVE_DOMAIN = "threatdetectivehq.com";
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const PROJECT_ID_PATTERN = /^[0-9]{1,18}$/;
 
 export interface Inputs {
   projectId: string;
@@ -48,8 +48,8 @@ export function readInputs(read: InputReader): Inputs {
 }
 
 /**
- * The project ID becomes a URL path segment. encodeURIComponent() leaves
- * "." and ".." untouched and URL normalisation then resolves them, so an
+ * Threat Detective project IDs are numbers. The ID becomes a URL path
+ * segment, and encodeURIComponent() leaves "." and ".." untouched, so an
  * unvalidated ID could redirect the request (and the token) to a different
  * endpoint on the API host.
  */
@@ -59,7 +59,8 @@ export function parseProjectId(raw: string): string {
   }
   if (!PROJECT_ID_PATTERN.test(raw)) {
     throw new ActionError(
-      "project-id may only contain letters, digits, hyphens and underscores.",
+      "project-id must be the numeric ID of your Threat Detective project " +
+        "(digits only).",
     );
   }
   return raw;

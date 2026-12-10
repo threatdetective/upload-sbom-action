@@ -91,12 +91,30 @@ function json(
  * project ID, a plain-HTTP sink that must never be reached, and a CONNECT
  * proxy.
  */
+// project-id must be numeric, so each scenario gets a number and the mock
+// API maps the number in the URL back to the scenario.
+const scenarioIds = new Map<string, string>();
+const scenarioNames = new Map<string, string>();
+
+/** The project ID that selects a scenario in the mock API. */
+export function project(scenario: string): string {
+  let id = scenarioIds.get(scenario);
+  if (!id) {
+    id = String(1000 + scenarioIds.size);
+    scenarioIds.set(scenario, id);
+    scenarioNames.set(id, scenario);
+  }
+  return id;
+}
+
 export class MockEnvironment {
   readonly apiRequests: ApiRequest[] = [];
   readonly sinkRequests: string[] = [];
   readonly proxyConnects: string[] = [];
   tokenRequests = 0;
   tokenAudiences: (string | null)[] = [];
+  /** Token requests after this many are accepted but never answered. */
+  answerTokenRequests = Infinity;
 
   apiPort = 0;
   private oidcPort = 0;
@@ -153,7 +171,11 @@ export class MockEnvironment {
     );
 
     const oidc = http.createServer((req, res) => {
+      if (req.headers.authorization !== "Bearer runtime-token") {
+        return json(res, 401, { message: "bad runtime token" });
+      }
       this.tokenRequests++;
+      if (this.tokenRequests > this.answerTokenRequests) return;
       this.tokenAudiences.push(
         new URL(req.url ?? "/", "http://oidc").searchParams.get("audience"),
       );
@@ -226,6 +248,7 @@ export class MockEnvironment {
     this.uploadAttempts.clear();
     this.tokenRequests = 0;
     this.tokenAudiences = [];
+    this.answerTokenRequests = Infinity;
   }
 
   get apiUrl(): string {
@@ -239,7 +262,7 @@ export class MockEnvironment {
       );
     if (!match)
       return json(res, 404, { error: "not_found", message: "no such route" });
-    const scenario = match[1] ?? "";
+    const scenario = scenarioNames.get(match[1] ?? "") ?? "";
     const queued = {
       status: "queued",
       import_id: IMPORT_ID,
@@ -285,6 +308,12 @@ export class MockEnvironment {
     }
 
     switch (scenario) {
+      case "pull-request-run":
+        return json(res, 403, {
+          error: "pull_request_run",
+          message:
+            "This run is for a pull request. Upload from a push to a protected branch or tag.",
+        });
       case "existing":
         return json(res, 200, {
           status: "existing",

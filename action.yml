@@ -7,7 +7,7 @@ branding:
 
 inputs:
   project-id:
-    description: 'Threat Detective project ID'
+    description: 'Numeric ID of the Threat Detective project'
     required: true
   sbom-file:
     description: 'Path to CycloneDX JSON SBOM file'

@@ -18,9 +18,8 @@ We will acknowledge reports within 3 business days.
 
 ### What the action trusts
 
-- **Workflow inputs are validated, not trusted.** `project-id` is
-  restricted to a safe character set because it becomes a URL path
-  segment; `api-url` must be HTTPS without credentials or a query string.
+- **Workflow inputs are validated, not trusted.** `project-id` must
+  be a number because it becomes a URL path segment; `api-url` must be HTTPS without credentials or a query string.
 - **The API response is untrusted.** It is validated before use, and
   server-supplied text is stripped of control characters before it is
   logged so it cannot inject workflow commands. This matters because
@@ -33,6 +32,8 @@ We will acknowledge reports within 3 business days.
   stores no long-lived credentials.
 - The token is masked from workflow logs and is only ever sent over
   HTTPS.
+- Every token request has a deadline. A refresh made while waiting for
+  an import is cancelled when `poll-timeout` runs out.
 - The token is requested for the origin of `api-url`, so it is only
   valid at the server it is sent to. A Threat Detective audience set
   through the deprecated `audience` input is refused for any other host,

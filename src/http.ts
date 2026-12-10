@@ -10,6 +10,8 @@ export interface HttpRequest {
   /** Budget for the whole exchange, including reading the response body. */
   timeoutMs: number;
   maxResponseBytes?: number;
+  /** Cancels the request early; the timeout still applies. */
+  signal?: AbortSignal | undefined;
 }
 
 export interface HttpResponse {
@@ -61,6 +63,9 @@ export const httpRequest: RequestFn = async (url, request) => {
     timedOut = true;
     controller.abort();
   }, request.timeoutMs);
+  const cancel = (): void => controller.abort();
+  if (request.signal?.aborted) cancel();
+  else request.signal?.addEventListener("abort", cancel, { once: true });
 
   try {
     const init = {
@@ -97,6 +102,9 @@ export const httpRequest: RequestFn = async (url, request) => {
         status,
       );
     }
+    if (request.signal?.aborted) {
+      throw new HttpError(`${method} ${url} was cancelled`, status);
+    }
     if (error instanceof HttpError) throw error;
     throw new HttpError(
       `${method} ${url} failed: ${describeError(error)}`,
@@ -104,6 +112,7 @@ export const httpRequest: RequestFn = async (url, request) => {
     );
   } finally {
     clearTimeout(timer);
+    request.signal?.removeEventListener("abort", cancel);
     // Releases the connection on every early exit; a no-op after success
     controller.abort();
   }

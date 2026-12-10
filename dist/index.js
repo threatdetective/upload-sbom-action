@@ -32042,14 +32042,21 @@ const ERROR_MESSAGES = new Map([
         "token_expired",
         "OIDC token has expired. This may happen if earlier workflow steps took too long.",
     ],
-    ["unauthorized", "Project not found. Check your project-id input."],
+    [
+        "unauthorized",
+        "Threat Detective rejected the credentials. Check, in this order: " +
+            "(1) the audience: remove the audience input so it defaults to the " +
+            "origin of api-url, and make sure api-url is your Threat Detective " +
+            "instance; (2) the project-id input; (3) that a CI integration for " +
+            "this repository exists at Project → Settings → CI integrations.",
+    ],
     [
         "no_matching_policy",
-        "No trust policy matches this token. Configure one at Project → Settings → CI/CD Integrations.",
+        "No trust policy matches this token. Configure one at Project → Settings → CI integrations.",
     ],
     [
         "policy_disabled",
-        "The matching trust policy is disabled. Enable it at Project → Settings → CI/CD Integrations.",
+        "The matching trust policy is disabled. Enable it at Project → Settings → CI integrations.",
     ],
     [
         "insufficient_scope",
@@ -32057,11 +32064,11 @@ const ERROR_MESSAGES = new Map([
     ],
     [
         "audience_mismatch",
-        'OIDC audience does not match the trust policy. Check the "audience" input matches your trust policy configuration.',
+        "OIDC audience does not match. Remove the audience input so it defaults to the origin of api-url, and make sure api-url is your Threat Detective instance.",
     ],
     [
         "subject_mismatch",
-        "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI/CD Integrations.",
+        "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI integrations.",
     ],
     [
         "claims_mismatch",
@@ -32080,6 +32087,39 @@ const ERROR_MESSAGES = new Map([
         "Failed to fetch OIDC signing keys from the identity provider. This is usually a transient error — retry the workflow.",
     ],
     ["not_found", "Resource not found. Check your project-id input."],
+]);
+// Reasons the API gives for refusing a run from a repository it trusts
+// (HTTP 403). The server's own sentence says what to do and is printed as
+// it is; the text here is used only when the server sends none.
+const REFUSAL_MESSAGES = new Map([
+    [
+        "ref_not_protected",
+        "This run is not on a protected branch or tag, and the CI integration accepts uploads only from those.",
+    ],
+    [
+        "pull_request_run",
+        "This run is for a pull request, and the CI integration accepts uploads only from runs on protected branches and tags.",
+    ],
+    [
+        "environment_missing",
+        "This job is not in an environment, and the CI integration accepts uploads only from jobs in the environment it names.",
+    ],
+    [
+        "environment_mismatch",
+        "This job is in a different environment from the one the CI integration names.",
+    ],
+    [
+        "environment_not_protected",
+        "This job's environment is not protected, and the CI integration accepts uploads only from a protected environment.",
+    ],
+    [
+        "repository_owner_mismatch",
+        "This repository's owner has changed since the CI integration pinned it. An organisation admin must reset the repository pin on the integration.",
+    ],
+    [
+        "integration_disabled",
+        "The CI integration for this repository is disabled. Ask an organisation admin to enable it.",
+    ],
 ]);
 function parseJson(text) {
     try {
@@ -32112,8 +32152,11 @@ function optionalCount(value) {
 function describeApiError(body) {
     const parsed = parseJson(body);
     if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error) {
-        const friendly = ERROR_MESSAGES.get(parsed.error);
         const detail = typeof parsed.message === "string" ? (0, text_1.sanitizeForLog)(parsed.message) : "";
+        const refusal = REFUSAL_MESSAGES.get(parsed.error);
+        if (refusal)
+            return `${detail || refusal} (${parsed.error})`;
+        const friendly = ERROR_MESSAGES.get(parsed.error);
         if (!friendly) {
             const code = (0, text_1.sanitizeForLog)(parsed.error, 100);
             return detail ? `${code}: ${detail}` : code;
@@ -32266,18 +32309,23 @@ async function pollImport(options, deps) {
     const url = `${projectUrl(options.apiUrl, options.projectId)}/imports/${encodeURIComponent(options.importId)}`;
     const deadline = deps.now() + options.timeoutSeconds * 1000;
     const pause = (ms) => deps.sleep(Math.max(0, Math.min(ms, deadline - deps.now())));
-    // core.getIDToken takes no deadline of its own, so the refresh is raced
-    // against what is left of the poll. A token that arrives after that is
-    // never used: the poll has already returned.
+    // The refresh may use only what is left of the poll. At the deadline it
+    // is cancelled, so no request is left running, and the race covers a
+    // refresh that does not stop when told to: a token that arrives late is
+    // never used, because the poll has already returned.
     const refreshToken = async () => {
         const remaining = deadline - deps.now();
         if (remaining <= 0)
             return null;
-        const refresh = options.refreshToken();
+        const controller = new AbortController();
         let timer;
         const expired = new Promise((resolve) => {
-            timer = setTimeout(() => resolve(null), remaining);
+            timer = setTimeout(() => {
+                controller.abort();
+                resolve(null);
+            }, remaining);
         });
+        const refresh = options.refreshToken(controller.signal);
         try {
             return await Promise.race([refresh, expired]);
         }
@@ -32421,6 +32469,11 @@ const httpRequest = async (url, request) => {
         timedOut = true;
         controller.abort();
     }, request.timeoutMs);
+    const cancel = () => controller.abort();
+    if (request.signal?.aborted)
+        cancel();
+    else
+        request.signal?.addEventListener("abort", cancel, { once: true });
     try {
         const init = {
             method,
@@ -32450,12 +32503,16 @@ const httpRequest = async (url, request) => {
         if (timedOut) {
             throw new HttpError(`${method} ${url} timed out after ${request.timeoutMs / 1000}s`, status);
         }
+        if (request.signal?.aborted) {
+            throw new HttpError(`${method} ${url} was cancelled`, status);
+        }
         if (error instanceof HttpError)
             throw error;
         throw new HttpError(`${method} ${url} failed: ${(0, text_1.describeError)(error)}`, status);
     }
     finally {
         clearTimeout(timer);
+        request.signal?.removeEventListener("abort", cancel);
         // Releases the connection on every early exit; a no-op after success
         controller.abort();
     }
@@ -32503,7 +32560,7 @@ exports.DEFAULT_POLL_TIMEOUT_SECONDS = 120;
 // GitHub-hosted jobs are limited to six hours
 exports.MAX_POLL_TIMEOUT_SECONDS = 6 * 60 * 60;
 const THREAT_DETECTIVE_DOMAIN = "threatdetectivehq.com";
-const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const PROJECT_ID_PATTERN = /^[0-9]{1,18}$/;
 function readInputs(read) {
     const projectId = parseProjectId(read("project-id"));
     const sbomFile = read("sbom-file");
@@ -32524,8 +32581,8 @@ function readInputs(read) {
     };
 }
 /**
- * The project ID becomes a URL path segment. encodeURIComponent() leaves
- * "." and ".." untouched and URL normalisation then resolves them, so an
+ * Threat Detective project IDs are numbers. The ID becomes a URL path
+ * segment, and encodeURIComponent() leaves "." and ".." untouched, so an
  * unvalidated ID could redirect the request (and the token) to a different
  * endpoint on the API host.
  */
@@ -32534,7 +32591,8 @@ function parseProjectId(raw) {
         throw new text_1.ActionError("Input required and not supplied: project-id");
     }
     if (!PROJECT_ID_PATTERN.test(raw)) {
-        throw new text_1.ActionError("project-id may only contain letters, digits, hyphens and underscores.");
+        throw new text_1.ActionError("project-id must be the numeric ID of your Threat Detective project " +
+            "(digits only).");
     }
     return raw;
 }
@@ -32623,6 +32681,96 @@ function parseBoolean(name, raw, fallback) {
 
 /***/ }),
 
+/***/ 6434:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_TOKEN_ATTEMPTS = exports.TOKEN_REQUEST_TIMEOUT_MS = void 0;
+exports.requestIdToken = requestIdToken;
+const http_1 = __nccwpck_require__(6803);
+const text_1 = __nccwpck_require__(8992);
+exports.TOKEN_REQUEST_TIMEOUT_MS = 30_000;
+exports.MAX_TOKEN_ATTEMPTS = 3;
+/**
+ * Requests an ID token from the runner's OIDC endpoint.
+ *
+ * This is the same request core.getIDToken() makes. It is made here because
+ * the toolkit call takes neither a timeout nor an abort signal: a request
+ * that stalls keeps the process alive long after the caller gave up on it.
+ * The caller is responsible for masking the returned token.
+ */
+async function requestIdToken(audience, deps, env, signal) {
+    const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    if (!requestUrl || !requestToken) {
+        throw new Error("the runner did not provide ACTIONS_ID_TOKEN_REQUEST_URL and " +
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+    }
+    let url;
+    try {
+        url = new URL(requestUrl);
+    }
+    catch {
+        throw new Error("ACTIONS_ID_TOKEN_REQUEST_URL is not a valid URL");
+    }
+    url.searchParams.set("audience", audience);
+    for (let attempt = 1;; attempt++) {
+        if (signal?.aborted)
+            throw new Error("the token request was cancelled");
+        let failure;
+        try {
+            const response = await deps.request(url.toString(), {
+                headers: {
+                    Authorization: `Bearer ${requestToken}`,
+                    Accept: "application/json",
+                    "User-Agent": "upload-sbom-action",
+                },
+                timeoutMs: exports.TOKEN_REQUEST_TIMEOUT_MS,
+                signal,
+            });
+            if (response.status >= 200 && response.status < 300) {
+                return parseToken(response.body);
+            }
+            failure = `HTTP ${response.status}: ${(0, text_1.sanitizeForLog)(response.body, 200)}`;
+            // Anything but "try again later" will fail the same way next time
+            if (response.status < 500 && response.status !== 429) {
+                throw new Error(failure);
+            }
+        }
+        catch (error) {
+            if (!(error instanceof http_1.HttpError))
+                throw error;
+            failure = error.message;
+        }
+        if (attempt >= exports.MAX_TOKEN_ATTEMPTS || signal?.aborted) {
+            throw new Error(failure);
+        }
+        await deps.sleep(1000 * attempt);
+    }
+}
+function parseToken(body) {
+    let parsed;
+    try {
+        parsed = JSON.parse(body);
+    }
+    catch {
+        parsed = undefined;
+    }
+    const value = typeof parsed === "object" && parsed !== null
+        ? parsed["value"]
+        : undefined;
+    if (typeof value !== "string" || value === "") {
+        // The body is not echoed: on a malformed success it may hold the token
+        throw new Error("the response from the OIDC endpoint held no token");
+    }
+    return value;
+}
+
+
+/***/ }),
+
 /***/ 9786:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
@@ -32667,6 +32815,7 @@ const core = __importStar(__nccwpck_require__(7484));
 const api_1 = __nccwpck_require__(6879);
 const http_1 = __nccwpck_require__(6803);
 const inputs_1 = __nccwpck_require__(8422);
+const oidc_1 = __nccwpck_require__(6434);
 const sbom_1 = __nccwpck_require__(594);
 const summary_1 = __nccwpck_require__(8855);
 const text_1 = __nccwpck_require__(8992);
@@ -32689,9 +32838,9 @@ async function run() {
             : `Unexpected error: ${(0, text_1.describeError)(error)}`);
     }
 }
-async function requestToken(audience) {
+async function requestToken(audience, signal) {
     try {
-        const token = await core.getIDToken(audience);
+        const token = await (0, oidc_1.requestIdToken)(audience, deps, process.env, signal);
         core.setSecret(token);
         return token;
     }
@@ -32770,7 +32919,7 @@ async function uploadAndReport() {
             projectId: inputs.projectId,
             importId,
             token,
-            refreshToken: () => requestToken(inputs.audience),
+            refreshToken: (signal) => requestToken(inputs.audience, signal),
             timeoutSeconds: inputs.pollTimeoutSeconds,
         }, deps));
         if (result.outcome === "finished") {

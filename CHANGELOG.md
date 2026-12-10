@@ -15,7 +15,8 @@ used as its GitHub release notes.
   Workflows that set it keep working, with one exception: a Threat
   Detective audience is refused when `api-url` is not a
   `threatdetectivehq.com` host.
-- **`project-id` must contain only letters, digits, `-` and `_`.**
+- **`project-id` must be a number**, which every Threat Detective project
+  ID is. Other values are rejected before a token is requested.
 - **`poll-timeout` must be a whole number of seconds from 1 to 21600.**
   Values such as `120s` were previously read as `120` and are now rejected.
 - **`api-url` may not contain credentials, a query string or a fragment.**
@@ -48,6 +49,9 @@ used as its GitHub release notes.
   Network errors and 5xx responses are now retried until the timeout.
 - An unknown error code such as `constructor` printed a JavaScript
   function instead of the error.
+- A token request that stalled could hang the step. Token requests now
+  have a deadline, and a refresh made while waiting for completion is
+  cancelled when `poll-timeout` runs out.
 
 ### Added
 
@@ -58,6 +62,12 @@ used as its GitHub release notes.
   requested.
 - Error messages include the server's explanation (for example which part
   of an SBOM is invalid) and the underlying cause of network failures.
+- When the CI integration refuses a run from a trusted repository (for
+  example a pull request run, or a branch that is not protected), the
+  reason the API gives is printed with its code (#19).
+- The message for a rejected token (HTTP 401) lists what to check,
+  starting with the audience, and settings paths use the new
+  **Project → Settings → CI integrations** name.
 - An empty `api-url`, `audience` or `poll-timeout` falls back to its
   default, so an unset `vars.*` expression no longer fails the step.
 - `dist/licenses.txt` lists the licences of bundled dependencies.

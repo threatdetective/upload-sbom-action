@@ -39,9 +39,25 @@ test("readInputs requires project-id and sbom-file", () => {
   assert.throws(() => readInputs(reader({ "project-id": "2" })), /sbom-file/);
 });
 
-test("parseProjectId accepts plain identifiers", () => {
-  for (const id of ["2", "12345", "proj_a-1", "A1b2"]) {
+test("parseProjectId accepts numeric IDs", () => {
+  for (const id of ["2", "12345", "007", "123456789012345678"]) {
     assert.equal(parseProjectId(id), id);
+  }
+});
+
+test("parseProjectId rejects anything that is not a plain number", () => {
+  for (const id of [
+    "proj_a-1",
+    "A1b2",
+    "2a",
+    "1.5",
+    "1e3",
+    "+2",
+    " 2",
+    "٢",
+    "1234567890123456789",
+  ]) {
+    assert.throws(() => parseProjectId(id), /numeric ID/, id);
   }
 });
 

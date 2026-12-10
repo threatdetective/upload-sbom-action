@@ -167,6 +167,47 @@ test("describeApiError keeps the server detail next to the friendly text", () =>
   assert.match(message, /components\[3\]\.purl is not a valid package URL/);
 });
 
+test("describeApiError prints the server's reason for a refusal as it is", () => {
+  assert.equal(
+    describeApiError(
+      JSON.stringify({
+        error: "pull_request_run",
+        message: "This run is for a pull request.\n::error::x",
+      }),
+    ),
+    "This run is for a pull request. ::error::x (pull_request_run)",
+  );
+  for (const code of [
+    "ref_not_protected",
+    "pull_request_run",
+    "environment_missing",
+    "environment_mismatch",
+    "environment_not_protected",
+    "repository_owner_mismatch",
+    "integration_disabled",
+  ]) {
+    const text = describeApiError(JSON.stringify({ error: code }));
+    assert.ok(text.endsWith(` (${code})`), text);
+    assert.ok(text.length > code.length + 20, text);
+  }
+  // A code added later falls back to the server's message
+  assert.equal(
+    describeApiError(
+      JSON.stringify({ error: "new_reason", message: "Because." }),
+    ),
+    "new_reason: Because.",
+  );
+});
+
+test("describeApiError names the audience first for a plain 401", () => {
+  const text = describeApiError(
+    JSON.stringify({ error: "unauthorized", message: "Invalid credentials" }),
+  );
+  assert.ok(text.indexOf("audience") < text.indexOf("project-id"), text);
+  assert.match(text, /Project → Settings → CI integrations/);
+  assert.match(text, /\(Server message: Invalid credentials\)$/);
+});
+
 test("describeApiError does not resolve codes through Object.prototype", () => {
   for (const code of [
     "constructor",
@@ -350,6 +391,22 @@ test("pollImport returns once the import completes", async () => {
   );
 });
 
+test("pollImport does not cancel a refresh that finishes in time", async () => {
+  const h = harness([response(401), response(200, { status: "completed" })]);
+  let refreshSignal: AbortSignal | undefined;
+  await pollImport(
+    {
+      ...pollOptions,
+      refreshToken: async (signal) => {
+        refreshSignal = signal;
+        return "tok-2";
+      },
+    },
+    h.deps,
+  );
+  assert.equal(refreshSignal?.aborted, false);
+});
+
 test("pollImport refreshes the token once on 401 and carries on", async () => {
   const h = harness([
     response(401, { error: "token_expired" }),
@@ -472,18 +529,22 @@ test(
   async () => {
     const h = harness([response(401), response(200, { status: "completed" })]);
     let deliver: (token: string) => void = () => {};
+    let refreshSignal: AbortSignal | undefined;
     const result = await pollImport(
       {
         ...pollOptions,
         timeoutSeconds: 0.05,
-        refreshToken: () =>
-          new Promise<string>((resolve) => {
+        refreshToken: (signal) => {
+          refreshSignal = signal;
+          return new Promise<string>((resolve) => {
             deliver = resolve;
-          }),
+          });
+        },
       },
       h.deps,
     );
     assert.deepEqual(result, { outcome: "timeout" });
+    assert.equal(refreshSignal?.aborted, true, "the refresh is cancelled");
     deliver("tok-late");
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.calls.length, 1);

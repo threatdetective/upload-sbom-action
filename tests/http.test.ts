@@ -106,6 +106,26 @@ test(
   },
 );
 
+test("stops at once when the caller cancels", { timeout: 10_000 }, async () => {
+  const controller = new AbortController();
+  const started = Date.now();
+  setTimeout(() => controller.abort(), 50);
+  await assert.rejects(
+    httpRequest(`${base}/stalled-headers`, {
+      timeoutMs: 8000,
+      signal: controller.signal,
+    }),
+    (error: Error) =>
+      error instanceof HttpError && /was cancelled/.test(error.message),
+  );
+  assert.ok(Date.now() - started < 4000);
+
+  await assert.rejects(
+    httpRequest(`${base}/ok`, { timeoutMs: 8000, signal: controller.signal }),
+    /was cancelled/,
+  );
+});
+
 test("does not follow redirects", async () => {
   hits.length = 0;
   await assert.rejects(

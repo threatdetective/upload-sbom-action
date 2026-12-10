@@ -63,14 +63,21 @@ const ERROR_MESSAGES = new Map<string, string>([
     "token_expired",
     "OIDC token has expired. This may happen if earlier workflow steps took too long.",
   ],
-  ["unauthorized", "Project not found. Check your project-id input."],
+  [
+    "unauthorized",
+    "Threat Detective rejected the credentials. Check, in this order: " +
+      "(1) the audience: remove the audience input so it defaults to the " +
+      "origin of api-url, and make sure api-url is your Threat Detective " +
+      "instance; (2) the project-id input; (3) that a CI integration for " +
+      "this repository exists at Project → Settings → CI integrations.",
+  ],
   [
     "no_matching_policy",
-    "No trust policy matches this token. Configure one at Project → Settings → CI/CD Integrations.",
+    "No trust policy matches this token. Configure one at Project → Settings → CI integrations.",
   ],
   [
     "policy_disabled",
-    "The matching trust policy is disabled. Enable it at Project → Settings → CI/CD Integrations.",
+    "The matching trust policy is disabled. Enable it at Project → Settings → CI integrations.",
   ],
   [
     "insufficient_scope",
@@ -78,11 +85,11 @@ const ERROR_MESSAGES = new Map<string, string>([
   ],
   [
     "audience_mismatch",
-    'OIDC audience does not match the trust policy. Check the "audience" input matches your trust policy configuration.',
+    "OIDC audience does not match. Remove the audience input so it defaults to the origin of api-url, and make sure api-url is your Threat Detective instance.",
   ],
   [
     "subject_mismatch",
-    "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI/CD Integrations.",
+    "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI integrations.",
   ],
   [
     "claims_mismatch",
@@ -101,6 +108,40 @@ const ERROR_MESSAGES = new Map<string, string>([
     "Failed to fetch OIDC signing keys from the identity provider. This is usually a transient error — retry the workflow.",
   ],
   ["not_found", "Resource not found. Check your project-id input."],
+]);
+
+// Reasons the API gives for refusing a run from a repository it trusts
+// (HTTP 403). The server's own sentence says what to do and is printed as
+// it is; the text here is used only when the server sends none.
+const REFUSAL_MESSAGES = new Map<string, string>([
+  [
+    "ref_not_protected",
+    "This run is not on a protected branch or tag, and the CI integration accepts uploads only from those.",
+  ],
+  [
+    "pull_request_run",
+    "This run is for a pull request, and the CI integration accepts uploads only from runs on protected branches and tags.",
+  ],
+  [
+    "environment_missing",
+    "This job is not in an environment, and the CI integration accepts uploads only from jobs in the environment it names.",
+  ],
+  [
+    "environment_mismatch",
+    "This job is in a different environment from the one the CI integration names.",
+  ],
+  [
+    "environment_not_protected",
+    "This job's environment is not protected, and the CI integration accepts uploads only from a protected environment.",
+  ],
+  [
+    "repository_owner_mismatch",
+    "This repository's owner has changed since the CI integration pinned it. An organisation admin must reset the repository pin on the integration.",
+  ],
+  [
+    "integration_disabled",
+    "The CI integration for this repository is disabled. Ask an organisation admin to enable it.",
+  ],
 ]);
 
 function parseJson(text: string): unknown {
@@ -135,9 +176,11 @@ function optionalCount(value: unknown): number | undefined {
 export function describeApiError(body: string): string {
   const parsed = parseJson(body);
   if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error) {
-    const friendly = ERROR_MESSAGES.get(parsed.error);
     const detail =
       typeof parsed.message === "string" ? sanitizeForLog(parsed.message) : "";
+    const refusal = REFUSAL_MESSAGES.get(parsed.error);
+    if (refusal) return `${detail || refusal} (${parsed.error})`;
+    const friendly = ERROR_MESSAGES.get(parsed.error);
     if (!friendly) {
       const code = sanitizeForLog(parsed.error, 100);
       return detail ? `${code}: ${detail}` : code;
@@ -341,8 +384,11 @@ export interface PollOptions {
   projectId: string;
   importId: string;
   token: string;
-  /** Mints a fresh OIDC token; they expire within minutes. */
-  refreshToken: () => Promise<string>;
+  /**
+   * Mints a fresh OIDC token; they expire within minutes. The signal fires
+   * when the poll runs out of time, and the request should stop with it.
+   */
+  refreshToken: (signal: AbortSignal) => Promise<string>;
   timeoutSeconds: number;
 }
 
@@ -355,17 +401,22 @@ export async function pollImport(
   const pause = (ms: number): Promise<void> =>
     deps.sleep(Math.max(0, Math.min(ms, deadline - deps.now())));
 
-  // core.getIDToken takes no deadline of its own, so the refresh is raced
-  // against what is left of the poll. A token that arrives after that is
-  // never used: the poll has already returned.
+  // The refresh may use only what is left of the poll. At the deadline it
+  // is cancelled, so no request is left running, and the race covers a
+  // refresh that does not stop when told to: a token that arrives late is
+  // never used, because the poll has already returned.
   const refreshToken = async (): Promise<string | null> => {
     const remaining = deadline - deps.now();
     if (remaining <= 0) return null;
-    const refresh = options.refreshToken();
+    const controller = new AbortController();
     let timer: NodeJS.Timeout | undefined;
     const expired = new Promise<null>((resolve) => {
-      timer = setTimeout(() => resolve(null), remaining);
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, remaining);
     });
+    const refresh = options.refreshToken(controller.signal);
     try {
       return await Promise.race([refresh, expired]);
     } finally {
