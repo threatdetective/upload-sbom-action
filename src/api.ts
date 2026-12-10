@@ -461,13 +461,14 @@ export async function pollImport(
       }
       if (
         failed !== undefined &&
-        failed >= 400 &&
+        failed >= 300 &&
         failed < 500 &&
         failed !== 408 &&
         failed !== 429
       ) {
-        // The status is known even though the body was unusable, and
-        // retrying cannot fix an authorisation or not-found error
+        // The status is known even though the response was unusable, and
+        // retrying cannot fix a redirect, an authorisation error or a
+        // not-found error
         throw new ActionError(
           `Could not check the import status (HTTP ${failed}): ` +
             `${error.message} The SBOM was uploaded; check the Threat ` +

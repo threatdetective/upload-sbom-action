@@ -493,6 +493,20 @@ test("pollImport refreshes the token once on a 401 whose body could not be read"
   assert.equal(again.calls.length, 2);
 });
 
+test("pollImport stops when the status endpoint redirects", async () => {
+  const h = harness([
+    new HttpError("GET x was redirected (HTTP 307) to https://e.example", 307),
+  ]);
+  await assert.rejects(
+    pollImport(pollOptions, h.deps),
+    (error: Error) =>
+      error instanceof ActionError &&
+      /\(HTTP 307\): GET x was redirected/.test(error.message),
+  );
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.sleeps, []);
+});
+
 test("pollImport retries a 5xx or 429 whose body could not be read", async () => {
   const h = harness([
     new HttpError("Response body too large", 502),
