@@ -9,35 +9,35 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # Runs the committed bundle against the production API. Deliberately no
+  # `npm ci` or build here: this job can mint OIDC tokens, so it executes
+  # nothing but the checked-out action. The CI workflow verifies that
+  # dist/ matches the source.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Fork PRs cannot mint OIDC tokens, so skip them
     if: github.event.pull_request.head.repo.fork != true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: '24'
-          cache: npm
-
-      - run: npm ci
-
-      - name: Build
-        run: npm run build
+          persist-credentials: false
 
       - name: Create test SBOM
         env:
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
           RUN_NUMBER: ${{ github.run_number }}
         run: |
+          SERIAL="$(cat /proc/sys/kernel/random/uuid)"
           cat > test-sbom.json << EOF
           {
             "bomFormat": "CycloneDX",
             "specVersion": "1.5",
-            "serialNumber": "urn:uuid:${RUN_ID}-${RUN_ATTEMPT}",
+            "serialNumber": "urn:uuid:${SERIAL}",
             "version": 1,
             "metadata": {
               "component": {

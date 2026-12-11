@@ -7,13 +7,13 @@ branding:
 
 inputs:
   project-id:
-    description: 'Threat Detective project ID'
+    description: 'Numeric ID of the Threat Detective project'
     required: true
   sbom-file:
     description: 'Path to CycloneDX JSON SBOM file'
     required: true
   api-url:
-    description: 'Threat Detective API base URL'
+    description: 'Threat Detective API base URL (must be HTTPS)'
     required: false
     default: 'https://eu.threatdetectivehq.com'
   software-item-name:
@@ -27,21 +27,21 @@ inputs:
     required: false
     default: 'true'
   audience:
-    description: 'OIDC audience claim'
+    description: 'Deprecated. OIDC audience claim; defaults to the origin of api-url, which is what Threat Detective expects'
     required: false
-    default: 'https://eu.threatdetectivehq.com'
+    deprecationMessage: 'The audience input is deprecated and will be removed in v2. The audience now defaults to the origin of api-url; remove this input.'
   wait-for-completion:
     description: 'Poll the import status until processing completes'
     required: false
     default: 'false'
   poll-timeout:
-    description: 'Maximum seconds to wait for import completion'
+    description: 'Maximum seconds to wait for import completion (1-21600)'
     required: false
     default: '120'
 
 outputs:
   status:
-    description: 'Import status: queued, existing, completed, or failed'
+    description: 'Import status: queued, existing, completed, or failed (stays queued if waiting timed out)'
   import-id:
     description: 'Import job ID (if queued)'
   software-item-version-id:

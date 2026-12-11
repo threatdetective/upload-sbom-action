@@ -4627,6 +4627,9 @@ class StreamHandler extends AsyncResource {
     this.body = body
     this.onInfo = onInfo || null
     this.throwOnError = throwOnError || false
+    // Set once the factory's writable is tracked: from then on its lifecycle
+    // owns the callback, which must not be invoked from onError.
+    this.responseStarted = false
 
     if (util.isStream(body)) {
       body.on('error', (err) => {
@@ -4705,12 +4708,16 @@ class StreamHandler extends AsyncResource {
         }
 
         this.callback = null
-        this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        if (callback) {
+          this.runInAsyncScope(callback, null, err || null, { opaque, trailers })
+        }
 
         if (err) {
           abort()
         }
       })
+
+      this.responseStarted = true
     }
 
     res.on('drain', resume)
@@ -4754,7 +4761,7 @@ class StreamHandler extends AsyncResource {
     if (res) {
       this.res = null
       util.destroy(res, err)
-    } else if (callback) {
+    } else if (callback && !this.responseStarted) {
       this.callback = null
       queueMicrotask(() => {
         this.runInAsyncScope(callback, null, err, { opaque })
@@ -6703,11 +6710,77 @@ class Request {
     }
   }
 
-  onUpgrade (statusCode, headers, socket) {
+  /**
+   * @param {number|null} statusCode
+   * @param {Buffer[]|null} headers
+   * @param {import('node:stream').Duplex} socket
+   * @param {string} [statusText]
+   */
+  onUpgrade (statusCode, headers, socket, statusText = '') {
+    this.onFinally()
+
     assert(!this.aborted)
     assert(!this.completed)
 
-    return this[kHandler].onUpgrade(statusCode, headers, socket)
+    if (statusCode !== null) {
+      this.#publishUpgradeHeaders(statusCode, headers, statusText)
+    }
+
+    const result = this[kHandler].onUpgrade(statusCode, headers, socket)
+
+    if (!this.aborted) {
+      this.completed = true
+      if (statusCode !== null) {
+        this.#publishUpgradeTrailers()
+      }
+    }
+
+    return result
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {import('node:http2').IncomingHttpHeaders} headers
+   * @param {(headers: import('node:http2').IncomingHttpHeaders) => Buffer[]} parseHeaders
+   * @param {string} [statusText]
+   */
+  onUpgradeResponse (statusCode, headers, parseHeaders, statusText = '') {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.headers.hasSubscribers) {
+      this.#publishUpgradeHeaders(statusCode, parseHeaders(headers), statusText)
+    }
+    this.#publishUpgradeTrailers()
+  }
+
+  /**
+   * @param {Error} error
+   */
+  onUpgradeError (error) {
+    assert(!this.aborted)
+    assert(this.completed)
+
+    if (channels.error.hasSubscribers) {
+      channels.error.publish({ request: this, error })
+    }
+  }
+
+  /**
+   * @param {number} statusCode
+   * @param {Buffer[]} headers
+   * @param {string} statusText
+   */
+  #publishUpgradeHeaders (statusCode, headers, statusText) {
+    if (channels.headers.hasSubscribers) {
+      channels.headers.publish({ request: this, response: { statusCode, headers, statusText } })
+    }
+  }
+
+  #publishUpgradeTrailers () {
+    if (channels.trailers.hasSubscribers) {
+      channels.trailers.publish({ request: this, trailers: [] })
+    }
   }
 
   onComplete (trailers) {
@@ -7848,7 +7921,7 @@ function defaultFactory (origin, opts) {
 }
 
 class Agent extends DispatcherBase {
-  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, ...options } = {}) {
+  constructor ({ factory = defaultFactory, maxRedirections = 0, connect, tls, ...options } = {}) {
     if (typeof factory !== 'function') {
       throw new InvalidArgumentError('factory must be a function.')
     }
@@ -7867,11 +7940,15 @@ class Agent extends DispatcherBase {
       connect = { ...connect }
     }
 
+    if (tls && typeof tls !== 'function') {
+      tls = { ...tls }
+    }
+
     this[kInterceptors] = options.interceptors?.Agent && Array.isArray(options.interceptors.Agent)
       ? options.interceptors.Agent
       : [createRedirectInterceptor({ maxRedirections })]
 
-    this[kOptions] = { ...util.deepClone(options), connect }
+    this[kOptions] = { ...util.deepClone(options), connect, tls }
     this[kOptions].interceptors = options.interceptors
       ? { ...options.interceptors }
       : undefined
@@ -8482,9 +8559,31 @@ class Parser {
   finish () {
     assert(currentParser === null)
     assert(this.ptr != null)
-    assert(!this.paused)
 
     const { llhttp } = this
+
+    // The peer closed the connection. If the body parser was paused by
+    // backpressure we must finish parsing before signalling EOF, otherwise
+    // llhttp_finish() would crash (it used to assert !paused) or report a
+    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+    // delivered bytes into the response stream, so resume across pauses and
+    // drain whatever is still buffered on the socket. A Content-Length/chunked
+    // body reaches on_message_complete during execute(); an EOF-delimited body
+    // stays paused (its length is unknown) and is completed by llhttp_finish().
+    if (this.paused) {
+      let data
+      do {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+        data = this.socket.read() || EMPTY_BUF
+        this.execute(data)
+      } while (this.paused && data.length > 0)
+
+      if (this.paused) {
+        llhttp.llhttp_resume(this.ptr)
+        this.paused = false
+      }
+    }
 
     let ret
 
@@ -8611,7 +8710,7 @@ class Parser {
   }
 
   onUpgrade (head) {
-    const { upgrade, client, socket, headers, statusCode } = this
+    const { upgrade, client, socket, headers, statusCode, statusText } = this
 
     assert(upgrade)
     assert(client[kSocket] === socket)
@@ -8646,9 +8745,10 @@ class Parser {
     client.emit('disconnect', client[kUrl], [client], new InformationalError('upgrade'))
 
     try {
-      request.onUpgrade(statusCode, headers, socket)
-    } catch (err) {
-      util.destroy(socket, err)
+      request.onUpgrade(statusCode, headers, socket, statusText)
+    } catch (error) {
+      util.errorRequest(client, request, error)
+      util.destroy(socket, error)
     }
 
     client[kResume]()
@@ -8905,8 +9005,6 @@ async function connectH1 (client, socket) {
   socket[kParser] = new Parser(client, socket, llhttpInstance)
 
   addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     const parser = this[kParser]
 
     // On Mac OS, we get an ECONNRESET even if there is a full body to be forwarded
@@ -9055,7 +9153,7 @@ async function connectH1 (client, socket) {
 
 function clearIdleSocketValidation (socket) {
   if (socket[kIdleSocketValidationTimeout]) {
-    clearTimeout(socket[kIdleSocketValidationTimeout])
+    clearImmediate(socket[kIdleSocketValidationTimeout])
     socket[kIdleSocketValidationTimeout] = null
   }
 
@@ -9064,15 +9162,23 @@ function clearIdleSocketValidation (socket) {
 
 function scheduleIdleSocketValidation (client, socket) {
   socket[kIdleSocketValidation] = 1
-  socket[kIdleSocketValidationTimeout] = setTimeout(() => {
+  // Yield to the check phase (after poll) so unsolicited bytes / FIN / RST
+  // already pending on this idle keep-alive socket are processed before the
+  // next request is written (GHSA-35p6-xmwp-9g52).
+  //
+  // setTimeout(0) pays Node's ~1ms timer floor on every sequential reuse
+  // (#5493). setImmediate avoids that, but an *unref'd* Immediate lets poll
+  // block for ~500ms when the event loop is otherwise idle (#5600 / #5606).
+  // A ref'd Immediate both keeps the pending request alive and makes poll
+  // return immediately — the hybrid those issues asked for.
+  socket[kIdleSocketValidationTimeout] = setImmediate(() => {
     socket[kIdleSocketValidationTimeout] = null
     socket[kIdleSocketValidation] = 2
 
     if (client[kSocket] === socket && !socket.destroyed) {
       client[kResume]()
     }
-  }, 0)
-  socket[kIdleSocketValidationTimeout].unref?.()
+  })
 }
 
 /**
@@ -9221,12 +9327,22 @@ function writeH1 (client, request) {
   const socket = client[kSocket]
   clearIdleSocketValidation(socket)
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    util.errorRequest(client, request, err || new RequestAbortedError())
+    if (request.completed) {
+      if (request.upgrade || request.method === 'CONNECT') {
+        util.destroy(socket, new InformationalError('aborted'))
+      }
+      return
+    }
+
+    util.errorRequest(client, request, error || new RequestAbortedError())
 
     util.destroy(body)
     util.destroy(socket, new InformationalError('aborted'))
@@ -9684,6 +9800,7 @@ module.exports = connectH1
 
 
 const assert = __nccwpck_require__(4589)
+const { errorMonitor } = __nccwpck_require__(8474)
 const { pipeline } = __nccwpck_require__(7075)
 const util = __nccwpck_require__(3440)
 const {
@@ -9760,6 +9877,15 @@ function parseH2Headers (headers) {
   return result
 }
 
+/**
+ * @param {import('node:http2').IncomingHttpHeaders} headers
+ * @returns {Buffer[]}
+ */
+function parseH2ResponseHeaders (headers) {
+  const { [HTTP2_HEADER_STATUS]: _statusCode, ...realHeaders } = headers
+  return parseH2Headers(realHeaders)
+}
+
 async function connectH2 (client, socket) {
   client[kSocket] = socket
 
@@ -9809,8 +9935,6 @@ async function connectH2 (client, socket) {
   socket[kHTTP2Session] = session
 
   util.addListener(socket, 'error', function (err) {
-    assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
     this[kError] = err
 
     this[kClient][kOnError](err)
@@ -9884,8 +10008,6 @@ function resumeH2 (client) {
 }
 
 function onHttp2SessionError (err) {
-  assert(err.code !== 'ERR_TLS_CERT_ALTNAME_INVALID')
-
   this[kSocket][kError] = err
   this[kClient][kOnError](err)
 }
@@ -9980,22 +10102,32 @@ function writeH2 (client, request) {
   headers[HTTP2_HEADER_AUTHORITY] = host || `${hostname}${port ? `:${port}` : ''}`
   headers[HTTP2_HEADER_METHOD] = method
 
-  const abort = (err) => {
-    if (request.aborted || request.completed) {
+  /**
+   * @param {Error} [error]
+   */
+  const abort = (error) => {
+    if (request.aborted) {
       return
     }
 
-    err = err || new RequestAbortedError()
+    if (request.completed) {
+      if (method === 'CONNECT' && stream != null) {
+        util.destroy(stream, error || new RequestAbortedError())
+      }
+      return
+    }
 
-    util.errorRequest(client, request, err)
+    error = error || new RequestAbortedError()
+
+    util.errorRequest(client, request, error)
 
     if (stream != null) {
-      util.destroy(stream, err)
+      util.destroy(stream, error)
     }
 
     // We do not destroy the socket as we can continue using the session
     // the stream get's destroyed and the session remains to create new streams
-    util.destroy(body, err)
+    util.destroy(body, error)
     client[kQueue][client[kRunningIdx]++] = null
     client[kResume]()
   }
@@ -10014,25 +10146,57 @@ function writeH2 (client, request) {
 
   if (method === 'CONNECT') {
     session.ref()
-    // We are already connected, streams are pending, first request
-    // will create a new stream. We trigger a request to create the stream and wait until
-    // `ready` event is triggered
     // We disabled endStream to allow the user to write to the stream
     stream = session.request(headers, { endStream: false, signal })
+    let upgradeResponseFinished = false
 
-    if (stream.id && !stream.pending) {
-      request.onUpgrade(null, null, stream)
-      ++session[kOpenStreams]
-      client[kQueue][client[kRunningIdx]++] = null
-    } else {
-      stream.once('ready', () => {
-        request.onUpgrade(null, null, stream)
-        ++session[kOpenStreams]
-        client[kQueue][client[kRunningIdx]++] = null
-      })
+    /**
+     * @param {import('node:http2').IncomingHttpHeaders} headers
+     */
+    const onResponse = (headers) => {
+      upgradeResponseFinished = true
+      stream.off(errorMonitor, onUpgradeError)
+      request.onUpgradeResponse(Number(headers[HTTP2_HEADER_STATUS]), headers, parseH2ResponseHeaders)
     }
 
+    /**
+     * @param {Error} error
+     */
+    const onUpgradeError = (error) => {
+      upgradeResponseFinished = true
+      stream.off('response', onResponse)
+      request.onUpgradeError(error)
+    }
+
+    const onReady = () => {
+      try {
+        request.onUpgrade(null, null, stream)
+      } catch (error) {
+        stream.off('response', onResponse)
+        abort(error)
+        return
+      }
+
+      if (request.aborted) {
+        return
+      }
+
+      stream.off('error', abort)
+      stream.once(errorMonitor, onUpgradeError)
+      client[kQueue][client[kRunningIdx]++] = null
+    }
+
+    stream.once('response', onResponse)
+    stream.once('error', abort)
+    ++session[kOpenStreams]
+    onReady()
+
     stream.once('close', () => {
+      if (!upgradeResponseFinished && request.completed) {
+        stream.off('response', onResponse)
+        stream.off(errorMonitor, onUpgradeError)
+        request.onUpgradeError(new InformationalError(`HTTP/2: "stream error" received - code ${stream.rstCode}`))
+      }
       session[kOpenStreams] -= 1
       if (session[kOpenStreams] === 0) session.unref()
     })
@@ -10542,9 +10706,10 @@ class Client extends DispatcherBase {
     // h2
     maxConcurrentStreams,
     allowH2,
-    webSocket
+    webSocket,
+    eventSource
   } = {}) {
-    super({ webSocket })
+    super({ webSocket, eventSource })
 
     if (keepAlive !== undefined) {
       throw new InvalidArgumentError('unsupported keepAlive, use pipelining=0 instead')
@@ -11066,6 +11231,7 @@ module.exports = Client
 "use strict";
 
 
+const buffer = __nccwpck_require__(4573)
 const Dispatcher = __nccwpck_require__(883)
 const {
   ClientDestroyedError,
@@ -11078,6 +11244,7 @@ const kOnDestroyed = Symbol('onDestroyed')
 const kOnClosed = Symbol('onClosed')
 const kInterceptedDispatch = Symbol('Intercepted Dispatch')
 const kWebSocketOptions = Symbol('webSocketOptions')
+const kEventSourceOptions = Symbol('eventSourceOptions')
 
 class DispatcherBase extends Dispatcher {
   constructor (opts) {
@@ -11088,12 +11255,19 @@ class DispatcherBase extends Dispatcher {
     this[kClosed] = false
     this[kOnClosed] = []
     this[kWebSocketOptions] = opts?.webSocket ?? {}
+    this[kEventSourceOptions] = opts?.eventSource ?? {}
   }
 
   get webSocketOptions () {
     return {
       maxFragments: this[kWebSocketOptions].maxFragments ?? 131072,
       maxPayloadSize: this[kWebSocketOptions].maxPayloadSize ?? 128 * 1024 * 1024
+    }
+  }
+
+  get eventSourceOptions () {
+    return {
+      maxEventSize: this[kEventSourceOptions].maxEventSize ?? buffer.kStringMaxLength
     }
   }
 
@@ -11376,18 +11550,36 @@ class EnvHttpProxyAgent extends DispatcherBase {
 
     const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts
 
-    this[kNoProxyAgent] = new Agent(agentOpts)
+    // The environment picks the route (direct, NO_PROXY or proxied), so the
+    // TLS options for the target must apply on every route, merged the same
+    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+    // `requestTls`. A `connect` function is a custom connector: it is used
+    // as-is on direct routes and cannot be applied to the target of a proxy.
+    const { connect, tls, requestTls } = agentOpts
+    const connectOpts = typeof connect === 'function' ? undefined : connect
+    const tlsOpts = typeof tls === 'object' ? tls : undefined
+
+    this[kNoProxyAgent] = new Agent(
+      requestTls && typeof connect !== 'function'
+        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+        : agentOpts
+    )
+
+    const proxyOpts = connectOpts || tlsOpts
+      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+      : agentOpts
 
     const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY
     if (HTTP_PROXY) {
-      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY })
+      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY })
     } else {
       this[kHttpProxyAgent] = this[kNoProxyAgent]
     }
 
     const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY
     if (HTTPS_PROXY) {
-      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY })
+      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY })
     } else {
       this[kHttpsProxyAgent] = this[kHttpProxyAgent]
     }
@@ -12111,7 +12303,10 @@ class ProxyAgent extends DispatcherBase {
       : []
     this[kRequestTls] = opts.requestTls
     this[kProxyTls] = opts.proxyTls
-    this[kProxyHeaders] = opts.headers || {}
+    // Copy the caller's headers: proxy-authorization is added below, and it
+    // must not leak into an object the caller shares with other agents (such
+    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+    this[kProxyHeaders] = { ...opts.headers }
     this[kTunnelProxy] = proxyTunnel
 
     if (opts.auth && opts.token) {
@@ -12328,6 +12523,9 @@ const globalDispatcher = Symbol.for('undici.globalDispatcher.1')
 const { InvalidArgumentError } = __nccwpck_require__(8707)
 const Agent = __nccwpck_require__(7405)
 
+// Fallback storage for when globalThis is not extensible (e.g. frozen)
+let fallbackDispatcher
+
 if (getGlobalDispatcher() === undefined) {
   setGlobalDispatcher(new Agent())
 }
@@ -12336,16 +12534,27 @@ function setGlobalDispatcher (agent) {
   if (!agent || typeof agent.dispatch !== 'function') {
     throw new InvalidArgumentError('Argument agent must implement Agent')
   }
-  Object.defineProperty(globalThis, globalDispatcher, {
-    value: agent,
-    writable: true,
-    enumerable: false,
-    configurable: false
-  })
+
+  try {
+    Object.defineProperty(globalThis, globalDispatcher, {
+      value: agent,
+      writable: true,
+      enumerable: false,
+      configurable: false
+    })
+  } catch (err) {
+    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+    // Use fallback storage instead
+    if (err instanceof TypeError) {
+      fallbackDispatcher = agent
+      return
+    }
+    throw err
+  }
 }
 
 function getGlobalDispatcher () {
-  return globalThis[globalDispatcher]
+  return globalThis[globalDispatcher] ?? fallbackDispatcher
 }
 
 module.exports = {
@@ -12530,8 +12739,17 @@ class RedirectHandler {
     // Remove headers referring to the original URL.
     // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
     // https://tools.ietf.org/html/rfc7231#section-6.4
-    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin)
+    // this.opts.origin may be a URL object or a non-canonical string, while
+    // origin is always URL.origin, so compare normalized origins.
+    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin
+    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin)
     this.opts.path = path
+    if (crossOrigin && this.opts.servername != null) {
+      // A TLS servername chosen for the original host must not be used to
+      // verify the certificate of another origin. Let the next request derive
+      // it from the new host instead.
+      this.opts.servername = null
+    }
     this.opts.origin = origin
     this.opts.maxRedirections = 0
     this.opts.query = null
@@ -12744,6 +12962,7 @@ class RetryHandler {
     this.end = null
     this.etag = null
     this.resume = null
+    this.headersSent = false
 
     // Handle possible onConnect duplication
     this.handler.onConnect(reason => {
@@ -12754,6 +12973,20 @@ class RetryHandler {
         this.reason = reason
       }
     })
+  }
+
+  checkpointResponseEnd (headers, resume) {
+    if (this.end == null && this.opts.method !== 'HEAD') {
+      const contentLength = headers['content-length']
+      this.end = contentLength != null ? Number(contentLength) - 1 : null
+
+      assert(
+        this.end == null || Number.isFinite(this.end),
+        'invalid content-length'
+      )
+    }
+
+    this.resume = this.end != null ? resume : null
   }
 
   onRequestSent () {
@@ -12844,7 +13077,12 @@ class RetryHandler {
     this.retryCount += 1
 
     if (statusCode >= 300) {
-      if (this.retryOpts.statusCodes.includes(statusCode) === false) {
+      // Only expose a response if no earlier attempt has reached the caller.
+      // Otherwise abort this attempt so the error settles the existing body
+      // instead of replacing it with a new response.
+      if (!this.headersSent && this.retryOpts.statusCodes.includes(statusCode) === false) {
+        this.headersSent = true
+        this.checkpointResponseEnd(headers, resume)
         return this.handler.onHeaders(
           statusCode,
           rawHeaders,
@@ -12913,8 +13151,15 @@ class RetryHandler {
 
       const { start, size, end = size - 1 } = contentRange
 
-      assert(this.start === start, 'content-range mismatch')
-      assert(this.end == null || this.end === end, 'content-range mismatch')
+      if (this.start !== start || (this.end != null && this.end !== end)) {
+        this.abort(
+          new RequestRetryError('Content-Range mismatch', statusCode, {
+            headers,
+            data: { count: this.retryCount }
+          })
+        )
+        return false
+      }
 
       this.resume = resume
       return true
@@ -12926,6 +13171,7 @@ class RetryHandler {
         const range = parseRangeHeader(headers['content-range'])
 
         if (range == null) {
+          this.headersSent = true
           return this.handler.onHeaders(
             statusCode,
             rawHeaders,
@@ -12964,6 +13210,7 @@ class RetryHandler {
       )
 
       this.resume = resume
+      this.headersSent = true
       this.etag = headers.etag != null ? headers.etag : null
 
       // Weak etags are not useful for comparison nor cache
@@ -13003,7 +13250,7 @@ class RetryHandler {
   }
 
   onError (err) {
-    if (this.aborted || isDisturbed(this.opts.body)) {
+    if (this.aborted || isDisturbed(this.opts.body) || (this.headersSent && this.resume == null)) {
       return this.handler.onError(err)
     }
 
@@ -17465,6 +17712,7 @@ module.exports = {
 
 "use strict";
 
+const buffer = __nccwpck_require__(4573)
 const { Transform } = __nccwpck_require__(7075)
 const { isASCIINumber, isValidLastEventId } = __nccwpck_require__(4811)
 
@@ -17488,6 +17736,63 @@ const COLON = 0x3A
  * @type {32} SPACE
  */
 const SPACE = 0x20
+
+const defaultMaxEventSize = buffer.kStringMaxLength
+
+const DATA = Buffer.from('data')
+const EVENT = Buffer.from('event')
+const ID = Buffer.from('id')
+const RETRY = Buffer.from('retry')
+
+// Each data field creates a string node, and each unconsumed input chunk keeps
+// a Buffer wrapper. The absolute ceiling protects the large default byte limit.
+const minParserItems = 1024
+const maxParserItems = 131072
+const bytesPerParserItem = 128
+
+function isASCIINumberBytes (buffer, start) {
+  if (start >= buffer.length) {
+    return false
+  }
+
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] < 0x30 || buffer[i] > 0x39) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isValidLastEventIdBytes (buffer, start) {
+  for (let i = start; i < buffer.length; i++) {
+    if (buffer[i] === 0x00) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function isFieldName (line, length, field) {
+  if (length !== field.length) {
+    return false
+  }
+
+  for (let i = 0; i < length; i++) {
+    if (line[i] !== field[i]) {
+      return false
+    }
+  }
+
+  return true
+}
+
+function createMaxEventSizeExceededError () {
+  const error = new Error('EventSource message size exceeded')
+  error.aborted = false
+  return error
+}
 
 /**
  * @typedef {object} EventSourceStreamEvent
@@ -17529,11 +17834,21 @@ class EventSourceStream extends Transform {
   eventEndCheck = false
 
   /**
-   * @type {Buffer}
+   * @type {Buffer[]}
    */
-  buffer = null
+  chunks = []
 
+  chunkIndex = 0
   pos = 0
+  lineChunkIndex = 0
+  linePos = 0
+  lineLength = 0
+  eventSize = 0
+  eventFieldSizes = { data: 0, event: 0, id: 0, retry: 0 }
+  dataLineCount = 0
+  maxEventSize
+  maxDataLines
+  maxBufferedChunks
 
   event = {
     data: undefined,
@@ -17544,6 +17859,7 @@ class EventSourceStream extends Transform {
 
   /**
    * @param {object} options
+   * @param {number} [options.maxEventSize]
    * @param {eventSourceSettings} options.eventSourceSettings
    * @param {Function} [options.push]
    */
@@ -17555,6 +17871,12 @@ class EventSourceStream extends Transform {
     super(options)
 
     this.state = options.eventSourceSettings || {}
+    this.maxEventSize = options.maxEventSize ?? defaultMaxEventSize
+    const parserItemLimit = this.maxEventSize > 0
+      ? Math.min(maxParserItems, Math.max(minParserItems, Math.floor(this.maxEventSize / bytesPerParserItem)))
+      : 0
+    this.maxDataLines = parserItemLimit
+    this.maxBufferedChunks = parserItemLimit
     if (options.push) {
       this.push = options.push
     }
@@ -17572,92 +17894,28 @@ class EventSourceStream extends Transform {
       return
     }
 
-    // Cache the chunk in the buffer, as the data might not be complete while
-    // processing it
-    // TODO: Investigate if there is a more performant way to handle
-    // incoming chunks
-    // see: https://github.com/nodejs/undici/issues/2630
-    if (this.buffer) {
-      this.buffer = Buffer.concat([this.buffer, chunk])
-    } else {
-      this.buffer = chunk
+    // A leading line ending can immediately release the currently buffered
+    // line, even when it uses the final allowed chunk slot.
+    if (this.maxEventSize > 0 &&
+        this.chunks.length >= this.maxBufferedChunks &&
+        chunk[0] !== LF && chunk[0] !== CR) {
+      callback(createMaxEventSizeExceededError())
+      return
     }
+    this.chunks.push(chunk)
 
     // Strip leading byte-order-mark if we opened the stream and started
     // the processing of the incoming data
     if (this.checkBOM) {
-      switch (this.buffer.length) {
-        case 1:
-          // Check if the first byte is the same as the first byte of the BOM
-          if (this.buffer[0] === BOM[0]) {
-            // If it is, we need to wait for more data
-            callback()
-            return
-          }
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-
-          // The buffer only contains one byte so we need to wait for more data
-          callback()
-          return
-        case 2:
-          // Check if the first two bytes are the same as the first two bytes
-          // of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1]
-          ) {
-            // If it is, we need to wait for more data, because the third byte
-            // is needed to determine if it is the BOM or not
-            callback()
-            return
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          // BOM anymore
-          this.checkBOM = false
-          break
-        case 3:
-          // Check if the first three bytes are the same as the first three
-          // bytes of the BOM
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // If it is, we can drop the buffered data, as it is only the BOM
-            this.buffer = Buffer.alloc(0)
-            // Set the checkBOM flag to false as we don't need to check for the
-            // BOM anymore
-            this.checkBOM = false
-
-            // Await more data
-            callback()
-            return
-          }
-          // If it is not the BOM, we can start processing the data
-          this.checkBOM = false
-          break
-        default:
-          // The buffer is longer than 3 bytes, so we can drop the BOM if it is
-          // present
-          if (
-            this.buffer[0] === BOM[0] &&
-            this.buffer[1] === BOM[1] &&
-            this.buffer[2] === BOM[2]
-          ) {
-            // Remove the BOM from the buffer
-            this.buffer = this.buffer.subarray(3)
-          }
-
-          // Set the checkBOM flag to false as we don't need to check for the
-          this.checkBOM = false
-          break
+      if (this.handleBOM()) {
+        callback()
+        return
       }
     }
 
-    while (this.pos < this.buffer.length) {
+    while (this.hasCurrentByte()) {
+      const byte = this.currentByte()
+
       // If the previous line ended with an end-of-line, we need to check
       // if the next character is also an end-of-line.
       if (this.eventEndCheck) {
@@ -17670,10 +17928,9 @@ class EventSourceStream extends Transform {
         if (this.crlfCheck) {
           // If the current character is a line feed, we can remove it
           // from the buffer and reset the crlfCheck flag
-          if (this.buffer[this.pos] === LF) {
-            this.buffer = this.buffer.subarray(this.pos + 1)
-            this.pos = 0
+          if (byte === LF) {
             this.crlfCheck = false
+            this.consumeCurrentByte()
 
             // It is possible that the line feed is not the end of the
             // event. We need to check if the next character is an
@@ -17689,19 +17946,17 @@ class EventSourceStream extends Transform {
           this.crlfCheck = false
         }
 
-        if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+        if (byte === LF || byte === CR) {
           // If the current character is a carriage return, we need to
           // set the crlfCheck flag to true, as we need to check if the
           // next character is a line feed so we can remove it from the
           // buffer
-          if (this.buffer[this.pos] === CR) {
+          if (byte === CR) {
             this.crlfCheck = true
           }
 
-          this.buffer = this.buffer.subarray(this.pos + 1)
-          this.pos = 0
-          if (
-            this.event.data !== undefined || this.event.event || this.event.id || this.event.retry) {
+          this.consumeCurrentByte()
+          if (this.hasPendingEvent()) {
             this.processEvent(this.event)
           }
           this.clearEvent()
@@ -17715,22 +17970,23 @@ class EventSourceStream extends Transform {
 
       // If the current character is an end-of-line, we can process the
       // line
-      if (this.buffer[this.pos] === LF || this.buffer[this.pos] === CR) {
+      if (byte === LF || byte === CR) {
         // If the current character is a carriage return, we need to
         // set the crlfCheck flag to true, as we need to check if the
         // next character is a line feed
-        if (this.buffer[this.pos] === CR) {
+        if (byte === CR) {
           this.crlfCheck = true
         }
 
         // In any case, we can process the line as we reached an
         // end-of-line character
-        this.parseLine(this.buffer.subarray(0, this.pos), this.event)
-
-        // Remove the processed line from the buffer
-        this.buffer = this.buffer.subarray(this.pos + 1)
-        // Reset the position as we removed the processed line from the buffer
-        this.pos = 0
+        try {
+          this.parseLine(this.readLine(), this.event)
+        } catch (error) {
+          callback(error)
+          return
+        }
+        this.consumeCurrentByte()
         // A line was processed and this could be the end of the event. We need
         // to check if the next line is empty to determine if the event is
         // finished.
@@ -17738,15 +17994,28 @@ class EventSourceStream extends Transform {
         continue
       }
 
-      this.pos++
+      // readLine() is only called after CR or LF. Reject an unfinished line
+      // before it can retain an unbounded number of decoded chunks. The seven
+      // extra bytes allow the longest field prefix ("event: " or "retry: ").
+      if (this.maxEventSize > 0 && ++this.lineLength > this.maxEventSize + 7) {
+        callback(createMaxEventSizeExceededError())
+        return
+      }
+      this.advanceCursor()
     }
 
     callback()
   }
 
+  _destroy (error, callback) {
+    this.chunks.length = 0
+    this.clearEvent()
+    super._destroy(error, callback)
+  }
+
   /**
    * @param {Buffer} line
-   * @param {EventStreamEvent} event
+   * @param {EventSourceStreamEvent} event
    */
   parseLine (line, event) {
     // If the line is empty (a blank line)
@@ -17763,65 +18032,72 @@ class EventSourceStream extends Transform {
       return
     }
 
-    let field = ''
-    let value = ''
+    let fieldLength = line.length
+    let valueStart = line.length
 
     // If the line contains a U+003A COLON character (:)
     if (colonPosition !== -1) {
-      // Collect the characters on the line before the first U+003A COLON
-      // character (:), and let field be that string.
-      // TODO: Investigate if there is a more performant way to extract the
-      // field
-      // see: https://github.com/nodejs/undici/issues/2630
-      field = line.subarray(0, colonPosition).toString('utf8')
+      fieldLength = colonPosition
 
       // Collect the characters on the line after the first U+003A COLON
       // character (:), and let value be that string.
       // If value starts with a U+0020 SPACE character, remove it from value.
-      let valueStart = colonPosition + 1
+      valueStart = colonPosition + 1
       if (line[valueStart] === SPACE) {
         ++valueStart
       }
-      // TODO: Investigate if there is a more performant way to extract the
-      // value
-      // see: https://github.com/nodejs/undici/issues/2630
-      value = line.subarray(valueStart).toString('utf8')
-
-      // Otherwise, the string is not empty but does not contain a U+003A COLON
-      // character (:)
-    } else {
-      // Process the field using the steps described below, using the whole
-      // line as the field name, and the empty string as the field value.
-      field = line.toString('utf8')
-      value = ''
     }
 
-    // Modify the event with the field name and value. The value is also
-    // decoded as UTF-8
-    switch (field) {
-      case 'data':
-        if (event[field] === undefined) {
-          event[field] = value
-        } else {
-          event[field] += `\n${value}`
-        }
-        break
-      case 'retry':
-        if (isASCIINumber(value)) {
-          event[field] = value
-        }
-        break
-      case 'id':
-        if (isValidLastEventId(value)) {
-          event[field] = value
-        }
-        break
-      case 'event':
-        if (value.length > 0) {
-          event[field] = value
-        }
-        break
+    if (isFieldName(line, fieldLength, DATA)) {
+      if (this.maxEventSize > 0 && this.dataLineCount >= this.maxDataLines) {
+        throw createMaxEventSizeExceededError()
+      }
+      const valueBytes = line.length - valueStart
+      const dataSize = this.eventFieldSizes.data + (event.data === undefined ? 0 : 1) + valueBytes
+      this.setEventFieldSize('data', dataSize)
+
+      const value = line.toString('utf8', valueStart)
+
+      if (event.data === undefined) {
+        event.data = value
+      } else {
+        event.data += `\n${value}`
+      }
+      this.dataLineCount++
+      return
     }
+
+    if (isFieldName(line, fieldLength, RETRY)) {
+      if (isASCIINumberBytes(line, valueStart)) {
+        this.setEventFieldSize('retry', line.length - valueStart)
+        event.retry = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, ID)) {
+      if (isValidLastEventIdBytes(line, valueStart)) {
+        this.setEventFieldSize('id', line.length - valueStart)
+        event.id = line.toString('utf8', valueStart)
+      }
+      return
+    }
+
+    if (isFieldName(line, fieldLength, EVENT)) {
+      if (valueStart < line.length) {
+        this.setEventFieldSize('event', line.length - valueStart)
+        event.event = line.toString('utf8', valueStart)
+      }
+    }
+  }
+
+  setEventFieldSize (field, size) {
+    const eventSize = this.eventSize - this.eventFieldSizes[field] + size
+    if (this.maxEventSize > 0 && eventSize > this.maxEventSize) {
+      throw createMaxEventSizeExceededError()
+    }
+    this.eventSize = eventSize
+    this.eventFieldSizes[field] = size
   }
 
   /**
@@ -17850,12 +18126,159 @@ class EventSourceStream extends Transform {
   }
 
   clearEvent () {
-    this.event = {
-      data: undefined,
-      event: undefined,
-      id: undefined,
-      retry: undefined
+    this.event.data = undefined
+    this.event.event = undefined
+    this.event.id = undefined
+    this.event.retry = undefined
+    this.eventSize = 0
+    this.dataLineCount = 0
+    this.eventFieldSizes.data = 0
+    this.eventFieldSizes.event = 0
+    this.eventFieldSizes.id = 0
+    this.eventFieldSizes.retry = 0
+  }
+
+  hasPendingEvent () {
+    return this.event.data !== undefined ||
+      this.event.event !== undefined ||
+      this.event.id !== undefined ||
+      this.event.retry !== undefined
+  }
+
+  hasCurrentByte () {
+    return this.chunkIndex < this.chunks.length &&
+      this.pos < this.chunks[this.chunkIndex].length
+  }
+
+  currentByte () {
+    return this.chunks[this.chunkIndex][this.pos]
+  }
+
+  consumeCurrentByte () {
+    this.advanceCursor()
+    this.syncLineStartToCursor()
+  }
+
+  advanceCursor () {
+    this.pos++
+
+    while (this.chunkIndex < this.chunks.length && this.pos >= this.chunks[this.chunkIndex].length) {
+      this.chunkIndex++
+      this.pos = 0
     }
+  }
+
+  syncLineStartToCursor () {
+    this.lineChunkIndex = this.chunkIndex
+    this.linePos = this.pos
+    this.lineLength = 0
+    this.dropConsumedChunks()
+  }
+
+  dropConsumedChunks () {
+    if (this.lineChunkIndex > 0) {
+      const consumed = this.lineChunkIndex
+      this.chunks.splice(0, consumed)
+      this.lineChunkIndex = 0
+      this.chunkIndex -= consumed
+    }
+
+    if (this.chunkIndex === this.chunks.length) {
+      this.chunks.length = 0
+      this.chunkIndex = 0
+      this.pos = 0
+      this.lineChunkIndex = 0
+      this.linePos = 0
+    }
+  }
+
+  readLine () {
+    if (this.lineChunkIndex === this.chunkIndex) {
+      return this.chunks[this.chunkIndex].subarray(this.linePos, this.pos)
+    }
+
+    const chunks = []
+    let length = 0
+
+    for (let i = this.lineChunkIndex; i <= this.chunkIndex; i++) {
+      const chunk = this.chunks[i]
+      const start = i === this.lineChunkIndex ? this.linePos : 0
+      const end = i === this.chunkIndex ? this.pos : chunk.length
+      const slice = chunk.subarray(start, end)
+      length += slice.length
+      chunks.push(slice)
+    }
+
+    return Buffer.concat(chunks, length)
+  }
+
+  peekBufferedByte (offset) {
+    let chunkIndex = this.lineChunkIndex
+    let pos = this.linePos
+
+    while (chunkIndex < this.chunks.length) {
+      const chunk = this.chunks[chunkIndex]
+      const remaining = chunk.length - pos
+
+      if (offset < remaining) {
+        return chunk[pos + offset]
+      }
+
+      offset -= remaining
+      chunkIndex++
+      pos = 0
+    }
+  }
+
+  discardLeadingBytes (count) {
+    while (count > 0 && this.lineChunkIndex < this.chunks.length) {
+      const chunk = this.chunks[this.lineChunkIndex]
+      const remaining = chunk.length - this.linePos
+
+      if (count < remaining) {
+        this.linePos += count
+        count = 0
+      } else {
+        count -= remaining
+        this.lineChunkIndex++
+        this.linePos = 0
+      }
+    }
+
+    this.chunkIndex = this.lineChunkIndex
+    this.pos = this.linePos
+    this.dropConsumedChunks()
+  }
+
+  handleBOM () {
+    const first = this.peekBufferedByte(0)
+    const second = this.peekBufferedByte(1)
+    const third = this.peekBufferedByte(2)
+
+    if (second === undefined) {
+      if (first === BOM[0]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return true
+    }
+
+    if (third === undefined) {
+      if (first === BOM[0] && second === BOM[1]) {
+        return true
+      }
+
+      this.checkBOM = false
+      return false
+    }
+
+    if (first === BOM[0] && second === BOM[1] && third === BOM[2]) {
+      this.discardLeadingBytes(3)
+    }
+
+    this.checkBOM = false
+    return !this.hasCurrentByte()
   }
 }
 
@@ -17883,6 +18306,7 @@ const { isNetworkError } = __nccwpck_require__(9051)
 const { delay } = __nccwpck_require__(4811)
 const { kEnumerableProperty } = __nccwpck_require__(3440)
 const { environmentSettingsObject } = __nccwpck_require__(3168)
+const { getGlobalDispatcher } = __nccwpck_require__(2581)
 
 let experimentalWarned = false
 
@@ -18164,6 +18588,7 @@ class EventSource extends EventTarget {
 
       const eventSourceStream = new EventSourceStream({
         eventSourceSettings: this.#state,
+        maxEventSize: this.#dispatcher.eventSourceOptions?.maxEventSize,
         push: (event) => {
           this.dispatchEvent(createFastMessageEvent(
             event.type,
@@ -18342,7 +18767,8 @@ webidl.converters.EventSourceInitDict = webidl.dictionaryConverter([
   },
   {
     key: 'dispatcher', // undici only
-    converter: webidl.converters.any
+    converter: webidl.converters.any,
+    defaultValue: () => getGlobalDispatcher()
   }
 ])
 
@@ -23449,8 +23875,10 @@ async function httpNetworkFetch (
   // 19. Run these steps in parallel:
 
   //    1. Run these steps, but abort when fetchParams is canceled:
-  fetchParams.controller.onAborted = onAborted
-  fetchParams.controller.on('terminated', onAborted)
+  if (!fetchParams.controller.resume) {
+    fetchParams.controller.on('terminated', onAborted)
+  }
+
   fetchParams.controller.resume = async () => {
     // 1. While true
     while (true) {
@@ -23619,8 +24047,6 @@ async function httpNetworkFetch (
           }
           location = headersList.get('location', true)
 
-          this.body = new Readable({ read: resume })
-
           const decoders = []
 
           const willFollow = location && request.redirect === 'follow' &&
@@ -23638,7 +24064,7 @@ async function httpNetworkFetch (
             // CVE fix similar to urllib3 (GHSA-gm62-xv2j-4w53) and curl (CVE-2022-32206).
             const maxContentEncodings = 5
             if (codings.length > maxContentEncodings) {
-              reject(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
+              this.abort(new Error(`too many content-encodings in response: ${codings.length}, maximum allowed is ${maxContentEncodings}`))
               return true
             }
 
@@ -23670,6 +24096,8 @@ async function httpNetworkFetch (
               }
             }
           }
+
+          this.body = new Readable({ read: resume })
 
           const onError = this.onError.bind(this)
 
@@ -23715,10 +24143,6 @@ async function httpNetworkFetch (
         onComplete () {
           if (this.abort) {
             fetchParams.controller.off('terminated', this.abort)
-          }
-
-          if (fetchParams.controller.onAborted) {
-            fetchParams.controller.off('terminated', fetchParams.controller.onAborted)
           }
 
           fetchParams.controller.ended = true
@@ -28963,7 +29387,7 @@ const {
   kReceivedClose,
   kResponse
 } = __nccwpck_require__(1216)
-const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
+const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = __nccwpck_require__(8625)
 const { channels } = __nccwpck_require__(2414)
 const { CloseEvent } = __nccwpck_require__(5188)
 const { makeRequest } = __nccwpck_require__(9967)
@@ -29062,7 +29486,10 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
       // 1. If response is a network error or its status is not 101,
       //    fail the WebSocket connection.
       if (response.type === 'error' || response.status !== 101) {
-        failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        // close() aborts the fetch after it has already failed the connection.
+        if (isConnecting(ws)) {
+          failWebsocketConnection(ws, 'Received network error or non-101 status code.')
+        }
         return
       }
 
@@ -29147,7 +29574,7 @@ function establishWebSocketConnection (url, protocols, client, ws, onEstablish, 
         // is specified, the server needs to include the same field and one of
         // the selected subprotocol values in its response for the connection to
         // be established.
-        if (!requestProtocols.includes(secProtocol)) {
+        if (requestProtocols === null || !requestProtocols.includes(secProtocol)) {
           failWebsocketConnection(ws, 'Protocol was not set in the opening handshake.')
           return
         }
@@ -29912,7 +30339,12 @@ class PerMessageDeflate {
 
         if (this.#maxPayloadSize > 0 && this.#inflate[kLength] > this.#maxPayloadSize) {
           callback(new MessageSizeExceededError())
+          // The inflater may still hold buffered input that can emit a late
+          // zlib error. Remove the data listener, then deterministically stop
+          // the stream so a subsequent 'error' cannot fire without a listener
+          // (which would terminate the process as an unhandled error event).
           this.#inflate.removeAllListeners()
+          this.#inflate.destroy()
           this.#inflate = null
           return
         }
@@ -30206,6 +30638,20 @@ class ByteParser extends Writable {
         if (isControlFrame(this.#info.opcode)) {
           this.#loop = this.parseControlFrame(body)
           this.#state = parserStates.INFO
+
+          // If the automatic PONG/CLOSE reply filled the socket's write buffer,
+          // stop parsing and resume on drain so a PING flood cannot grow the
+          // outbound queue without bound.
+          const socket = this.ws[kResponse].socket
+          if (this.#loop && socket.writableNeedDrain) {
+            this.#loop = false
+            socket.once('drain', () => {
+              if (this.destroyed) return
+              this.#loop = true
+              this.run(callback)
+            })
+            return
+          }
         } else {
           if (!this.#info.compressed) {
             if (!this.writeFragments(body)) {
@@ -30612,7 +31058,7 @@ module.exports = {
 
 const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = __nccwpck_require__(1216)
 const { states, opcodes } = __nccwpck_require__(736)
-const { ErrorEvent, createFastMessageEvent } = __nccwpck_require__(5188)
+const { ErrorEvent, CloseEvent, createFastMessageEvent } = __nccwpck_require__(5188)
 const { isUtf8 } = __nccwpck_require__(4573)
 const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = __nccwpck_require__(1900)
 
@@ -30812,11 +31258,26 @@ function failWebsocketConnection (ws, reason) {
     response.socket.destroy()
   }
 
+  // A connection that was never established has no socket close listener,
+  // so the connection is closed here instead of in onSocketClose.
+  const wasConnecting = isConnecting(ws)
+
+  if (wasConnecting) {
+    ws[kReadyState] = states.CLOSED
+  }
+
   if (reason) {
     // TODO: process.nextTick
     fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
       error: new Error(reason),
       message: reason
+    })
+  }
+
+  if (wasConnecting) {
+    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+      wasClean: false,
+      code: 1006
     })
   }
 }
@@ -31537,7 +31998,795 @@ module.exports = {
 
 /***/ }),
 
-/***/ 1730:
+/***/ 6879:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_RETRY_AFTER_SECONDS = exports.MAX_UPLOAD_ATTEMPTS = exports.POLL_INTERVAL_MS = exports.POLL_REQUEST_TIMEOUT_MS = exports.UPLOAD_TIMEOUT_MS = void 0;
+exports.describeApiError = describeApiError;
+exports.parseUploadResponse = parseUploadResponse;
+exports.parseImportStatus = parseImportStatus;
+exports.retryAfterSeconds = retryAfterSeconds;
+exports.uploadSbom = uploadSbom;
+exports.pollImport = pollImport;
+const http_1 = __nccwpck_require__(6803);
+const text_1 = __nccwpck_require__(8992);
+exports.UPLOAD_TIMEOUT_MS = 120_000;
+exports.POLL_REQUEST_TIMEOUT_MS = 30_000;
+exports.POLL_INTERVAL_MS = 5_000;
+exports.MAX_UPLOAD_ATTEMPTS = 3;
+exports.MAX_RETRY_AFTER_SECONDS = 60;
+const IMPORT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// A Map rather than an object literal: an error code such as "constructor"
+// must not resolve to something inherited from Object.prototype.
+const ERROR_MESSAGES = new Map([
+    [
+        "missing_token",
+        "Internal error — OIDC token was not sent correctly. Please report this as a bug.",
+    ],
+    [
+        "invalid_format",
+        "Internal error — Authorization header was malformed. Please report this as a bug.",
+    ],
+    [
+        "decode_error",
+        "OIDC token could not be decoded. The token may be corrupted.",
+    ],
+    [
+        "signature_invalid",
+        "OIDC token signature verification failed. Ensure your trust policy issuer URL is correct.",
+    ],
+    [
+        "token_expired",
+        "OIDC token has expired. This may happen if earlier workflow steps took too long.",
+    ],
+    [
+        "unauthorized",
+        "Threat Detective rejected the credentials. Check, in this order: " +
+            "(1) the audience: remove the audience input so it defaults to the " +
+            "origin of api-url, and make sure api-url is your Threat Detective " +
+            "instance; (2) the project-id input; (3) that a CI integration for " +
+            "this repository exists at Project → Settings → CI integrations.",
+    ],
+    [
+        "no_matching_policy",
+        "No trust policy matches this token. Configure one at Project → Settings → CI integrations.",
+    ],
+    [
+        "policy_disabled",
+        "The matching trust policy is disabled. Enable it at Project → Settings → CI integrations.",
+    ],
+    [
+        "insufficient_scope",
+        'Trust policy does not allow SBOM uploads. Add "sbom:upload" to allowed scopes.',
+    ],
+    [
+        "audience_mismatch",
+        "OIDC audience does not match. Remove the audience input so it defaults to the origin of api-url, and make sure api-url is your Threat Detective instance.",
+    ],
+    [
+        "subject_mismatch",
+        "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI integrations.",
+    ],
+    [
+        "claims_mismatch",
+        "Token claims do not satisfy the trust policy conditions. Check claim_conditions in your trust policy.",
+    ],
+    [
+        "validation_error",
+        "Invalid SBOM — ensure the file is valid CycloneDX JSON format.",
+    ],
+    [
+        "rate_limited",
+        "Rate limit exceeded. Re-run the workflow, or stagger your CI pipelines.",
+    ],
+    [
+        "jwks_error",
+        "Failed to fetch OIDC signing keys from the identity provider. This is usually a transient error — retry the workflow.",
+    ],
+    ["not_found", "Resource not found. Check your project-id input."],
+]);
+// Reasons the API gives for refusing a run from a repository it trusts
+// (HTTP 403). The server's own sentence says what to do and is printed as
+// it is; the text here is used only when the server sends none.
+const REFUSAL_MESSAGES = new Map([
+    [
+        "ref_not_protected",
+        "This run is not on a protected branch or tag, and the CI integration accepts uploads only from those.",
+    ],
+    [
+        "pull_request_run",
+        "This run is for a pull request, and the CI integration accepts uploads only from runs on protected branches and tags.",
+    ],
+    [
+        "environment_missing",
+        "This job is not in an environment, and the CI integration accepts uploads only from jobs in the environment it names.",
+    ],
+    [
+        "environment_mismatch",
+        "This job is in a different environment from the one the CI integration names.",
+    ],
+    [
+        "environment_not_protected",
+        "This job's environment is not protected, and the CI integration accepts uploads only from a protected environment.",
+    ],
+    [
+        "repository_owner_mismatch",
+        "This repository's owner has changed since the CI integration pinned it. An organisation admin must reset the repository pin on the integration.",
+    ],
+    [
+        "integration_disabled",
+        "The CI integration for this repository is disabled. Ask an organisation admin to enable it.",
+    ],
+]);
+function parseJson(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+}
+function isRecord(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function optionalText(value) {
+    if (typeof value === "string")
+        return value === "" ? undefined : value;
+    if (typeof value === "number" && Number.isFinite(value))
+        return String(value);
+    return undefined;
+}
+function optionalCount(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0
+        ? value
+        : undefined;
+}
+/**
+ * Turns an API error response into a message for the user: the friendly
+ * explanation for a known error code, plus whatever detail the server gave
+ * (for a rejected SBOM that detail says which part is invalid).
+ */
+function describeApiError(body) {
+    const parsed = parseJson(body);
+    if (isRecord(parsed) && typeof parsed.error === "string" && parsed.error) {
+        const detail = typeof parsed.message === "string" ? (0, text_1.sanitizeForLog)(parsed.message) : "";
+        const refusal = REFUSAL_MESSAGES.get(parsed.error);
+        if (refusal)
+            return `${detail || refusal} (${parsed.error})`;
+        const friendly = ERROR_MESSAGES.get(parsed.error);
+        if (!friendly) {
+            const code = (0, text_1.sanitizeForLog)(parsed.error, 100);
+            return detail ? `${code}: ${detail}` : code;
+        }
+        return detail ? `${friendly} (Server message: ${detail})` : friendly;
+    }
+    return (0, text_1.sanitizeForLog)(body) || "(empty response body)";
+}
+/**
+ * Validates a successful upload response. `status` is strict because the
+ * action's result depends on it; the descriptive fields are lenient so that
+ * an upload the server accepted is never reported as a failure over a
+ * missing or oddly typed optional field.
+ */
+function parseUploadResponse(body) {
+    const parsed = parseJson(body);
+    if (!isRecord(parsed)) {
+        throw new text_1.ActionError(`Unexpected response from API: ${(0, text_1.sanitizeForLog)(body) || "(empty response body)"}`);
+    }
+    const status = parsed.status;
+    if (status !== "queued" && status !== "existing") {
+        throw new text_1.ActionError("Unexpected response from API: missing or unknown status " +
+            `(${(0, text_1.sanitizeForLog)(JSON.stringify(status) ?? "undefined", 100)}). ` +
+            "The SBOM may not have been accepted.");
+    }
+    let importId;
+    if (parsed.import_id !== undefined && parsed.import_id !== null) {
+        if (typeof parsed.import_id !== "string" ||
+            !IMPORT_ID_PATTERN.test(parsed.import_id)) {
+            throw new text_1.ActionError(`Unexpected import_id format returned by API: ${(0, text_1.sanitizeForLog)(parsed.import_id, 100)}`);
+        }
+        importId = parsed.import_id;
+    }
+    return {
+        status,
+        importId,
+        softwareItemName: optionalText(parsed.software_item_name),
+        version: optionalText(parsed.version),
+        componentCount: optionalCount(parsed.component_count),
+        softwareItemVersionId: optionalText(parsed.software_item_version_id),
+        message: optionalText(parsed.message),
+    };
+}
+/** Returns null when the body is not a recognisable import status. */
+function parseImportStatus(body) {
+    const parsed = parseJson(body);
+    if (!isRecord(parsed))
+        return null;
+    const status = parsed.status;
+    if (status !== "queued" &&
+        status !== "processing" &&
+        status !== "completed" &&
+        status !== "failed") {
+        return null;
+    }
+    const errorMessages = Array.isArray(parsed.error_messages)
+        ? parsed.error_messages.filter((m) => typeof m === "string")
+        : [];
+    return {
+        status,
+        componentCount: optionalCount(parsed.component_count),
+        softwareItemVersionId: optionalText(parsed.software_item_version_id),
+        errorMessages,
+    };
+}
+/**
+ * Seconds the server asked us to wait, from the JSON body or the
+ * Retry-After header (delta-seconds or an HTTP-date), capped so a hostile
+ * or confused server cannot stall the job.
+ */
+function retryAfterSeconds(response, fallback, now) {
+    let seconds;
+    const parsed = parseJson(response.body);
+    if (isRecord(parsed) &&
+        typeof parsed.retry_after === "number" &&
+        Number.isFinite(parsed.retry_after) &&
+        parsed.retry_after >= 0) {
+        seconds = parsed.retry_after;
+    }
+    if (seconds === undefined) {
+        const header = response.headers.get("retry-after")?.trim() ?? "";
+        if (/^[0-9]+$/.test(header)) {
+            seconds = Number(header);
+        }
+        else if (header) {
+            const date = Date.parse(header);
+            if (!Number.isNaN(date))
+                seconds = Math.ceil((date - now) / 1000);
+        }
+    }
+    if (seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
+        seconds = fallback;
+    }
+    return Math.min(Math.ceil(seconds), exports.MAX_RETRY_AFTER_SECONDS);
+}
+function projectUrl(apiUrl, projectId) {
+    return `${apiUrl}/api/v1/projects/${encodeURIComponent(projectId)}/sbom`;
+}
+function authHeaders(token) {
+    return { Authorization: `Bearer ${token}`, Accept: "application/json" };
+}
+async function uploadSbom(options, deps) {
+    const url = projectUrl(options.apiUrl, options.projectId);
+    deps.info(`POST ${url}`);
+    for (let attempt = 1;; attempt++) {
+        const form = new FormData();
+        form.append("sbom", new Blob([options.sbom.content], { type: "application/json" }), options.sbom.name);
+        form.append("auto_create", options.autoCreate ? "true" : "false");
+        if (options.softwareItemName) {
+            form.append("software_item_name", options.softwareItemName);
+        }
+        if (options.version)
+            form.append("version", options.version);
+        let response;
+        try {
+            response = await deps.request(url, {
+                method: "POST",
+                headers: authHeaders(options.token),
+                body: form,
+                timeoutMs: exports.UPLOAD_TIMEOUT_MS,
+            });
+        }
+        catch (error) {
+            // Not retried: the server may already have accepted the SBOM
+            if (error instanceof http_1.HttpError) {
+                throw new text_1.ActionError(`Upload failed: ${error.message}`);
+            }
+            throw error;
+        }
+        // Only statuses where the server states it did not process the request
+        // are retried, so a retry can never create a duplicate import.
+        const retryable = response.status === 429 || response.status === 503;
+        if (retryable && attempt < exports.MAX_UPLOAD_ATTEMPTS) {
+            const wait = retryAfterSeconds(response, 10 * attempt, deps.now());
+            deps.info(`Upload attempt ${attempt} of ${exports.MAX_UPLOAD_ATTEMPTS} was rejected ` +
+                `(HTTP ${response.status}); retrying in ${wait}s...`);
+            await deps.sleep(wait * 1000);
+            continue;
+        }
+        if (response.status >= 400) {
+            throw new text_1.ActionError(`Upload failed (HTTP ${response.status}): ${describeApiError(response.body)}`);
+        }
+        if (response.status < 200 || response.status >= 300) {
+            throw new text_1.ActionError(`Upload failed: unexpected HTTP status ${response.status}.`);
+        }
+        return parseUploadResponse(response.body);
+    }
+}
+async function pollImport(options, deps) {
+    const url = `${projectUrl(options.apiUrl, options.projectId)}/imports/${encodeURIComponent(options.importId)}`;
+    const deadline = deps.now() + options.timeoutSeconds * 1000;
+    const pause = (ms) => deps.sleep(Math.max(0, Math.min(ms, deadline - deps.now())));
+    // The refresh may use only what is left of the poll. At the deadline it
+    // is cancelled, so no request is left running, and the race covers a
+    // refresh that does not stop when told to: a token that arrives late is
+    // never used, because the poll has already returned.
+    const refreshToken = async () => {
+        const remaining = deadline - deps.now();
+        if (remaining <= 0)
+            return null;
+        const controller = new AbortController();
+        let timer;
+        const expired = new Promise((resolve) => {
+            timer = setTimeout(() => {
+                controller.abort();
+                resolve(null);
+            }, remaining);
+        });
+        const refresh = options.refreshToken(controller.signal);
+        try {
+            return await Promise.race([refresh, expired]);
+        }
+        catch (error) {
+            // The first token was issued, so this is not a permissions problem,
+            // and the upload it authorised has already gone through
+            throw new text_1.ActionError("Could not renew the OIDC token while waiting for the import: " +
+                `${(0, text_1.describeError)(error)}. The SBOM was uploaded; check the Threat ` +
+                "Detective dashboard for the import result.");
+        }
+        finally {
+            clearTimeout(timer);
+            // A refresh that fails after losing the race has nobody to report to
+            refresh.catch(() => { });
+        }
+    };
+    let token = options.token;
+    let tokenRefreshed = false;
+    for (;;) {
+        const remaining = deadline - deps.now();
+        if (remaining <= 0)
+            return { outcome: "timeout" };
+        let response;
+        try {
+            response = await deps.request(url, {
+                headers: authHeaders(token),
+                timeoutMs: Math.min(exports.POLL_REQUEST_TIMEOUT_MS, remaining),
+            });
+        }
+        catch (error) {
+            if (!(error instanceof http_1.HttpError))
+                throw error;
+            const failed = error.status;
+            if (failed === 401 && !tokenRefreshed) {
+                // Same recovery as a readable 401 below
+                deps.info("OIDC token was rejected; requesting a fresh one...");
+                const fresh = await refreshToken();
+                if (fresh === null)
+                    return { outcome: "timeout" };
+                token = fresh;
+                tokenRefreshed = true;
+                continue;
+            }
+            if (failed !== undefined &&
+                failed >= 300 &&
+                failed < 500 &&
+                failed !== 408 &&
+                failed !== 429) {
+                // The status is known even though the response was unusable, and
+                // retrying cannot fix a redirect, an authorisation error or a
+                // not-found error
+                throw new text_1.ActionError(`Could not check the import status (HTTP ${failed}): ` +
+                    `${error.message} The SBOM was uploaded; check the Threat ` +
+                    "Detective dashboard for the import result.");
+            }
+            // The upload already succeeded; a network blip is worth riding out
+            deps.warning(`Status check failed, will retry: ${error.message}`);
+            await pause(exports.POLL_INTERVAL_MS);
+            continue;
+        }
+        if (response.status === 401 && !tokenRefreshed) {
+            // The token outlives a short poll but not a long one
+            deps.info("OIDC token was rejected; requesting a fresh one...");
+            const fresh = await refreshToken();
+            if (fresh === null)
+                return { outcome: "timeout" };
+            token = fresh;
+            tokenRefreshed = true;
+            continue;
+        }
+        if (response.status === 429) {
+            const wait = retryAfterSeconds(response, 10, deps.now());
+            deps.info(`Rate limited, retrying after ${wait}s...`);
+            await pause(wait * 1000);
+            continue;
+        }
+        if (response.status >= 500 || response.status === 408) {
+            deps.warning(`Status check failed (HTTP ${response.status}), will retry: ` +
+                (0, text_1.sanitizeForLog)(response.body, 200));
+            await pause(exports.POLL_INTERVAL_MS);
+            continue;
+        }
+        if (response.status >= 400) {
+            // Retrying cannot fix an authorisation or not-found error
+            throw new text_1.ActionError(`Could not check the import status (HTTP ${response.status}): ` +
+                `${describeApiError(response.body)} The SBOM was uploaded; check ` +
+                "the Threat Detective dashboard for the import result.");
+        }
+        tokenRefreshed = false;
+        const status = parseImportStatus(response.body);
+        if (!status) {
+            deps.warning("Could not parse the import status response, will retry");
+            await pause(exports.POLL_INTERVAL_MS);
+            continue;
+        }
+        deps.info(`Import status: ${status.status}`);
+        if (status.status === "completed" || status.status === "failed") {
+            return { outcome: "finished", status };
+        }
+        await pause(exports.POLL_INTERVAL_MS);
+    }
+}
+
+
+/***/ }),
+
+/***/ 6803:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.httpRequest = exports.HttpError = void 0;
+const http_client_1 = __nccwpck_require__(4844);
+const text_1 = __nccwpck_require__(8992);
+const DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024;
+/** A transport-level failure: no usable HTTP response was received. */
+class HttpError extends Error {
+    /** Set when the server answered but the response could not be used. */
+    status;
+    constructor(message, status) {
+        super(message);
+        this.name = "HttpError";
+        this.status = status;
+    }
+}
+exports.HttpError = HttpError;
+let proxyResolver;
+/**
+ * Node's fetch ignores HTTPS_PROXY / NO_PROXY, while the toolkit client used
+ * to obtain the OIDC token honours them. Borrow the toolkit's dispatcher so
+ * both requests take the same route on runners behind a corporate proxy.
+ */
+function proxyDispatcher(url) {
+    proxyResolver ??= new http_client_1.HttpClient("upload-sbom-action");
+    return proxyResolver.getAgentDispatcher(url);
+}
+const httpRequest = async (url, request) => {
+    const method = request.method ?? "GET";
+    const maxBytes = request.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
+    const controller = new AbortController();
+    let timedOut = false;
+    // Known once the headers arrive, and kept on any later failure so the
+    // caller can still tell a 403 from a network blip.
+    let status;
+    // The timer stays armed until the body has been read: clearing it once
+    // the headers arrive would let a stalled body hang the job indefinitely.
+    const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, request.timeoutMs);
+    const cancel = () => controller.abort();
+    if (request.signal?.aborted)
+        cancel();
+    else
+        request.signal?.addEventListener("abort", cancel, { once: true });
+    try {
+        const init = {
+            method,
+            headers: request.headers,
+            body: request.body,
+            // Never follow redirects: a 307/308 would re-send the SBOM to
+            // wherever the Location header points, including plain HTTP.
+            redirect: "manual",
+            signal: controller.signal,
+            dispatcher: proxyDispatcher(url),
+        };
+        const response = await fetch(url, init);
+        status = response.status;
+        if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get("location") ?? "an unknown URL";
+            throw new HttpError(`${method} ${url} was redirected (HTTP ${response.status}) to ` +
+                `${(0, text_1.sanitizeForLog)(location, 200)}. Redirects are not followed; ` +
+                "check the api-url input.", response.status);
+        }
+        return {
+            status: response.status,
+            headers: response.headers,
+            body: await readBody(response, maxBytes),
+        };
+    }
+    catch (error) {
+        if (timedOut) {
+            throw new HttpError(`${method} ${url} timed out after ${request.timeoutMs / 1000}s`, status);
+        }
+        if (request.signal?.aborted) {
+            throw new HttpError(`${method} ${url} was cancelled`, status);
+        }
+        if (error instanceof HttpError)
+            throw error;
+        throw new HttpError(`${method} ${url} failed: ${(0, text_1.describeError)(error)}`, status);
+    }
+    finally {
+        clearTimeout(timer);
+        request.signal?.removeEventListener("abort", cancel);
+        // Releases the connection on every early exit; a no-op after success
+        controller.abort();
+    }
+};
+exports.httpRequest = httpRequest;
+async function readBody(response, maxBytes) {
+    if (!response.body)
+        return "";
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done)
+            break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            throw new HttpError(`Response body (HTTP ${response.status}) exceeded the ${maxBytes} byte limit; refusing to read further.`, response.status);
+        }
+        chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+}
+
+
+/***/ }),
+
+/***/ 8422:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_POLL_TIMEOUT_SECONDS = exports.DEFAULT_POLL_TIMEOUT_SECONDS = exports.DEFAULT_API_URL = void 0;
+exports.readInputs = readInputs;
+exports.parseProjectId = parseProjectId;
+exports.parseApiUrl = parseApiUrl;
+exports.isThreatDetectiveHost = isThreatDetectiveHost;
+exports.resolveAudience = resolveAudience;
+exports.parsePollTimeout = parsePollTimeout;
+exports.parseBoolean = parseBoolean;
+const text_1 = __nccwpck_require__(8992);
+exports.DEFAULT_API_URL = "https://eu.threatdetectivehq.com";
+exports.DEFAULT_POLL_TIMEOUT_SECONDS = 120;
+// GitHub-hosted jobs are limited to six hours
+exports.MAX_POLL_TIMEOUT_SECONDS = 6 * 60 * 60;
+const THREAT_DETECTIVE_DOMAIN = "threatdetectivehq.com";
+const PROJECT_ID_PATTERN = /^[0-9]{1,18}$/;
+function readInputs(read) {
+    const projectId = parseProjectId(read("project-id"));
+    const sbomFile = read("sbom-file");
+    if (!sbomFile) {
+        throw new text_1.ActionError("Input required and not supplied: sbom-file");
+    }
+    const apiUrl = parseApiUrl(read("api-url"));
+    return {
+        projectId,
+        sbomFile,
+        apiUrl,
+        audience: resolveAudience(read("audience"), apiUrl),
+        softwareItemName: read("software-item-name"),
+        version: read("version"),
+        autoCreate: parseBoolean("auto-create", read("auto-create"), true),
+        waitForCompletion: parseBoolean("wait-for-completion", read("wait-for-completion"), false),
+        pollTimeoutSeconds: parsePollTimeout(read("poll-timeout")),
+    };
+}
+/**
+ * Threat Detective project IDs are numbers. The ID becomes a URL path
+ * segment, and encodeURIComponent() leaves "." and ".." untouched, so an
+ * unvalidated ID could redirect the request (and the token) to a different
+ * endpoint on the API host.
+ */
+function parseProjectId(raw) {
+    if (!raw) {
+        throw new text_1.ActionError("Input required and not supplied: project-id");
+    }
+    if (!PROJECT_ID_PATTERN.test(raw)) {
+        throw new text_1.ActionError("project-id must be the numeric ID of your Threat Detective project " +
+            "(digits only).");
+    }
+    return raw;
+}
+/**
+ * Validates the API base URL and returns it without a trailing slash.
+ * An empty value (for example an unset `vars.*` expression) falls back to
+ * the default instead of failing.
+ */
+function parseApiUrl(raw) {
+    if (!raw)
+        return exports.DEFAULT_API_URL;
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    }
+    catch {
+        throw new text_1.ActionError("api-url is not a valid URL.");
+    }
+    if (parsed.protocol !== "https:") {
+        throw new text_1.ActionError(`api-url must use HTTPS (got ${parsed.protocol}). ` +
+            "Sending OIDC tokens over plaintext HTTP is not allowed.");
+    }
+    if (parsed.username || parsed.password) {
+        throw new text_1.ActionError("api-url must not contain credentials.");
+    }
+    if (parsed.search || parsed.hash) {
+        throw new text_1.ActionError("api-url must not contain a query string or fragment.");
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+}
+function isThreatDetectiveHost(hostname) {
+    const host = hostname.toLowerCase();
+    return (host === THREAT_DETECTIVE_DOMAIN ||
+        host.endsWith(`.${THREAT_DETECTIVE_DOMAIN}`));
+}
+function isThreatDetectiveAudience(audience) {
+    try {
+        return isThreatDetectiveHost(new URL(audience).hostname);
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * Chooses the OIDC audience. Threat Detective expects the base URL of the
+ * instance the upload goes to, so by default the token is requested for the
+ * origin of api-url. A token is then only ever valid at the server it is
+ * sent to, whatever api-url points at.
+ *
+ * The deprecated audience input still wins when set, with one exception: a
+ * Threat Detective audience is never combined with another host, because
+ * that server could replay the token against Threat Detective.
+ */
+function resolveAudience(raw, apiUrl) {
+    const url = new URL(apiUrl);
+    if (!raw)
+        return url.origin;
+    if (!isThreatDetectiveHost(url.hostname) && isThreatDetectiveAudience(raw)) {
+        throw new text_1.ActionError(`The audience "${raw}" belongs to Threat Detective, but api-url ` +
+            `(${url.hostname}) is not a Threat Detective host. Refusing to send ` +
+            "that token to another server.");
+    }
+    return raw;
+}
+function parsePollTimeout(raw) {
+    if (!raw)
+        return exports.DEFAULT_POLL_TIMEOUT_SECONDS;
+    const value = /^[0-9]+$/.test(raw) ? Number(raw) : NaN;
+    if (!(value >= 1 && value <= exports.MAX_POLL_TIMEOUT_SECONDS)) {
+        throw new text_1.ActionError("poll-timeout must be a whole number of seconds between 1 and " +
+            `${exports.MAX_POLL_TIMEOUT_SECONDS}.`);
+    }
+    return value;
+}
+function parseBoolean(name, raw, fallback) {
+    if (!raw)
+        return fallback;
+    const value = raw.toLowerCase();
+    if (value === "true")
+        return true;
+    if (value === "false")
+        return false;
+    throw new text_1.ActionError(`${name} must be "true" or "false".`);
+}
+
+
+/***/ }),
+
+/***/ 6434:
+/***/ ((__unused_webpack_module, exports, __nccwpck_require__) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_TOKEN_ATTEMPTS = exports.TOKEN_REQUEST_TIMEOUT_MS = void 0;
+exports.requestIdToken = requestIdToken;
+const http_1 = __nccwpck_require__(6803);
+const text_1 = __nccwpck_require__(8992);
+exports.TOKEN_REQUEST_TIMEOUT_MS = 30_000;
+exports.MAX_TOKEN_ATTEMPTS = 3;
+/**
+ * Requests an ID token from the runner's OIDC endpoint.
+ *
+ * This is the same request core.getIDToken() makes. It is made here because
+ * the toolkit call takes neither a timeout nor an abort signal: a request
+ * that stalls keeps the process alive long after the caller gave up on it.
+ * The caller is responsible for masking the returned token.
+ */
+async function requestIdToken(audience, deps, env, signal) {
+    const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+    const requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    if (!requestUrl || !requestToken) {
+        throw new Error("the runner did not provide ACTIONS_ID_TOKEN_REQUEST_URL and " +
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+    }
+    let url;
+    try {
+        url = new URL(requestUrl);
+    }
+    catch {
+        throw new Error("ACTIONS_ID_TOKEN_REQUEST_URL is not a valid URL");
+    }
+    url.searchParams.set("audience", audience);
+    for (let attempt = 1;; attempt++) {
+        if (signal?.aborted)
+            throw new Error("the token request was cancelled");
+        let failure;
+        try {
+            const response = await deps.request(url.toString(), {
+                headers: {
+                    Authorization: `Bearer ${requestToken}`,
+                    Accept: "application/json",
+                    "User-Agent": "upload-sbom-action",
+                },
+                timeoutMs: exports.TOKEN_REQUEST_TIMEOUT_MS,
+                signal,
+            });
+            if (response.status >= 200 && response.status < 300) {
+                return parseToken(response.body);
+            }
+            failure = `HTTP ${response.status}: ${(0, text_1.sanitizeForLog)(response.body, 200)}`;
+            if (!retryable(response.status))
+                throw new Error(failure);
+        }
+        catch (error) {
+            if (!(error instanceof http_1.HttpError))
+                throw error;
+            // A redirect, or a refusal whose body could not be read, is as
+            // final as one that could
+            if (error.status !== undefined && !retryable(error.status)) {
+                throw new Error(error.message);
+            }
+            failure = error.message;
+        }
+        if (attempt >= exports.MAX_TOKEN_ATTEMPTS || signal?.aborted) {
+            throw new Error(failure);
+        }
+        await deps.sleep(1000 * attempt);
+    }
+}
+/** Only "try again later" can turn out differently on another attempt. */
+function retryable(status) {
+    return status === 408 || status === 429 || status >= 500;
+}
+function parseToken(body) {
+    let parsed;
+    try {
+        parsed = JSON.parse(body);
+    }
+    catch {
+        parsed = undefined;
+    }
+    const value = typeof parsed === "object" && parsed !== null
+        ? parsed["value"]
+        : undefined;
+    if (typeof value !== "string" || value === "") {
+        // The body is not echoed: on a malformed success it may hold the token
+        throw new Error("the response from the OIDC endpoint held no token");
+    }
+    return value;
+}
+
+
+/***/ }),
+
+/***/ 9786:
 /***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
 
 "use strict";
@@ -31576,303 +32825,408 @@ var __importStar = (this && this.__importStar) || (function () {
     };
 })();
 Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.run = run;
 const core = __importStar(__nccwpck_require__(7484));
-const fs = __importStar(__nccwpck_require__(9896));
-const path = __importStar(__nccwpck_require__(6928));
-const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_RETRY_AFTER_SECONDS = 60;
-const MAX_ERROR_BODY_LENGTH = 500;
-const IMPORT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ERROR_MESSAGES = {
-    missing_token: "Internal error — OIDC token was not sent correctly. Please report this as a bug.",
-    invalid_format: "Internal error — Authorization header was malformed. Please report this as a bug.",
-    decode_error: "OIDC token could not be decoded. The token may be corrupted.",
-    signature_invalid: "OIDC token signature verification failed. Ensure your trust policy issuer URL is correct.",
-    token_expired: "OIDC token has expired. This may happen if earlier workflow steps took too long.",
-    unauthorized: "Project not found. Check your project-id input.",
-    no_matching_policy: "No trust policy matches this token. Configure one at Project → Settings → CI/CD Integrations.",
-    policy_disabled: "The matching trust policy is disabled. Enable it at Project → Settings → CI/CD Integrations.",
-    insufficient_scope: 'Trust policy does not allow SBOM uploads. Add "sbom:upload" to allowed scopes.',
-    audience_mismatch: 'OIDC audience does not match the trust policy. Check the "audience" input matches your trust policy configuration.',
-    subject_mismatch: "Repository not allowed by the trust policy subject filter. Update the filter at Project → Settings → CI/CD Integrations.",
-    claims_mismatch: "Token claims do not satisfy the trust policy conditions. Check claim_conditions in your trust policy.",
-    validation_error: "Invalid SBOM — ensure the file is valid CycloneDX JSON format.",
-    rate_limited: "Rate limit exceeded. Re-run the workflow, or stagger your CI pipelines.",
-    jwks_error: "Failed to fetch OIDC signing keys from the identity provider. This is usually a transient error — retry the workflow.",
-    not_found: "Resource not found. Check your project-id and import-id values.",
+const api_1 = __nccwpck_require__(6879);
+const http_1 = __nccwpck_require__(6803);
+const inputs_1 = __nccwpck_require__(8422);
+const oidc_1 = __nccwpck_require__(6434);
+const sbom_1 = __nccwpck_require__(594);
+const summary_1 = __nccwpck_require__(8855);
+const text_1 = __nccwpck_require__(8992);
+const deps = {
+    request: http_1.httpRequest,
+    sleep: (ms) => ms <= 0
+        ? Promise.resolve()
+        : new Promise((resolve) => setTimeout(resolve, ms)),
+    now: () => Date.now(),
+    info: (message) => core.info(message),
+    warning: (message) => core.warning(message),
 };
 async function run() {
     try {
-        const projectId = core.getInput("project-id", { required: true });
-        const sbomFile = core.getInput("sbom-file", { required: true });
-        const apiUrl = validateApiUrl(core.getInput("api-url", { required: false }));
-        const softwareItemName = core.getInput("software-item-name", {
-            required: false,
-        });
-        const version = core.getInput("version", { required: false });
-        const autoCreate = core.getBooleanInput("auto-create", { required: false });
-        const audience = core.getInput("audience", { required: false });
-        const waitForCompletion = core.getBooleanInput("wait-for-completion", {
-            required: false,
-        });
-        const pollTimeout = parseInt(core.getInput("poll-timeout", { required: false }), 10);
-        if (isNaN(pollTimeout) || pollTimeout <= 0) {
-            core.setFailed("poll-timeout must be a positive integer");
-            return;
-        }
-        const resolvedPath = validateSbomPath(sbomFile);
-        const stats = fs.statSync(resolvedPath);
-        if (stats.size > 50 * 1024 * 1024) {
-            core.setFailed("SBOM file exceeds the maximum size of 50MB");
-            return;
-        }
-        core.info(`SBOM file: ${resolvedPath} (${formatBytes(stats.size)})`);
-        // Step 1: Acquire OIDC token
-        core.startGroup("Requesting OIDC token");
-        let token;
-        try {
-            token = await core.getIDToken(audience);
-            core.setSecret(token);
-            core.info("OIDC token acquired successfully");
-        }
-        catch (error) {
-            core.endGroup();
-            core.setFailed("Failed to acquire OIDC token. Ensure your workflow has:\n\n" +
-                "  permissions:\n" +
-                "    id-token: write\n\n" +
-                `Error: ${error instanceof Error ? error.message : String(error)}`);
-            return;
-        }
-        core.endGroup();
-        // Step 2: Upload SBOM
-        core.startGroup("Uploading SBOM");
-        const uploadUrl = `${apiUrl}/api/v1/projects/${encodeURIComponent(projectId)}/sbom`;
-        core.info(`POST ${uploadUrl}`);
-        const fileContent = fs.readFileSync(resolvedPath);
-        const fileName = path.basename(resolvedPath);
-        const formData = new FormData();
-        formData.append("sbom", new Blob([fileContent], { type: "application/json" }), fileName);
-        formData.append("auto_create", autoCreate ? "true" : "false");
-        if (softwareItemName) {
-            formData.append("software_item_name", softwareItemName);
-        }
-        if (version) {
-            formData.append("version", version);
-        }
-        const uploadResponse = await fetchWithTimeout(uploadUrl, {
-            method: "POST",
-            headers: {
-                Authorization: `Bearer ${token}`,
-                Accept: "application/json",
-            },
-            body: formData,
-        });
-        const uploadBody = await uploadResponse.text();
-        core.endGroup();
-        if (uploadResponse.status === 429) {
-            const parsed = safeParseJson(uploadBody);
-            const retryAfter = parsed?.retry_after ??
-                parseRetryAfterSeconds(uploadResponse.headers.get("Retry-After"), 30);
-            core.setFailed(`Rate limit exceeded. Retry after ${retryAfter} seconds. ` +
-                "Reduce upload frequency or stagger your CI pipelines.");
-            return;
-        }
-        if (uploadResponse.status >= 400) {
-            const parsed = safeParseJson(uploadBody);
-            if (parsed?.error) {
-                const friendly = ERROR_MESSAGES[parsed.error] ?? `${parsed.error}: ${parsed.message}`;
-                core.setFailed(`Upload failed (HTTP ${uploadResponse.status}): ${friendly}`);
-            }
-            else {
-                core.setFailed(`Upload failed (HTTP ${uploadResponse.status}): ${truncate(uploadBody)}`);
-            }
-            return;
-        }
-        const upload = safeParseJson(uploadBody);
-        if (!upload) {
-            core.setFailed(`Unexpected response from API: ${truncate(uploadBody)}`);
-            return;
-        }
-        core.setOutput("status", upload.status);
-        if (upload.import_id) {
-            if (!IMPORT_ID_PATTERN.test(upload.import_id)) {
-                core.setFailed(`Unexpected import_id format returned by API: ${truncate(upload.import_id)}`);
-                return;
-            }
-            core.setOutput("import-id", upload.import_id);
-        }
-        if (upload.software_item_name)
-            core.setOutput("software-item-name", upload.software_item_name);
-        if (upload.version)
-            core.setOutput("version", upload.version);
-        if (upload.component_count !== undefined)
-            core.setOutput("component-count", upload.component_count.toString());
-        if (upload.software_item_version_id !== undefined)
-            core.setOutput("software-item-version-id", upload.software_item_version_id.toString());
-        if (upload.status === "existing") {
-            core.info(`SBOM already imported: ${upload.message ?? "duplicate serial number"}`);
-        }
-        else {
-            core.info(`SBOM queued for import (ID: ${upload.import_id}, ` +
-                `software item: ${upload.software_item_name}, ` +
-                `version: ${upload.version}, ` +
-                `components: ${upload.component_count})`);
-        }
-        // Step 3: Poll for completion (if requested)
-        if (waitForCompletion && upload.status === "queued" && upload.import_id) {
-            core.startGroup("Waiting for import completion");
-            const importStatus = await pollImportStatus(apiUrl, projectId, upload.import_id, token, pollTimeout);
-            if (importStatus) {
-                core.setOutput("status", importStatus.status);
-                if (importStatus.component_count !== undefined) {
-                    core.setOutput("component-count", importStatus.component_count.toString());
-                }
-                if (importStatus.software_item_version_id !== undefined) {
-                    core.setOutput("software-item-version-id", importStatus.software_item_version_id.toString());
-                }
-                if (importStatus.status === "failed") {
-                    const errors = importStatus.error_messages?.join(", ") ?? "unknown";
-                    core.setFailed(`Import failed: ${errors}`);
-                    core.endGroup();
-                    await writeSummary(upload, importStatus);
-                    return;
-                }
-                core.info(`Import completed: ${importStatus.component_count ?? 0} components`);
-            }
-            core.endGroup();
-            await writeSummary(upload, importStatus);
-        }
-        else {
-            await writeSummary(upload, null);
-        }
+        await uploadAndReport();
     }
     catch (error) {
-        core.setFailed(`Unexpected error: ${error instanceof Error ? error.message : String(error)}`);
+        core.setFailed(error instanceof text_1.ActionError
+            ? error.message
+            : `Unexpected error: ${(0, text_1.describeError)(error)}`);
     }
 }
-async function pollImportStatus(apiUrl, projectId, importId, token, timeoutSeconds) {
-    const pollUrl = `${apiUrl}/api/v1/projects/${encodeURIComponent(projectId)}/sbom/imports/${encodeURIComponent(importId)}`;
-    const deadline = Date.now() + timeoutSeconds * 1000;
-    const pollInterval = 5000;
-    while (Date.now() < deadline) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0)
-            break;
-        const response = await fetchWithTimeout(pollUrl, {
-            headers: {
-                Authorization: `Bearer ${token}`,
-                Accept: "application/json",
-            },
-        });
-        if (response.status === 429) {
-            const rawRetryAfter = parseRetryAfterSeconds(response.headers.get("Retry-After"), 10);
-            const retryAfter = Math.min(rawRetryAfter, MAX_RETRY_AFTER_SECONDS);
-            const sleepMs = Math.min(retryAfter * 1000, deadline - Date.now());
-            if (sleepMs <= 0)
-                break;
-            core.info(`Rate limited, retrying after ${retryAfter}s...`);
-            await sleep(sleepMs);
-            continue;
-        }
-        if (response.status >= 400) {
-            const body = await response.text();
-            core.warning(`Poll request failed (HTTP ${response.status}): ${truncate(body, 200)}`);
-            await sleep(Math.min(pollInterval, deadline - Date.now()));
-            continue;
-        }
-        const status = safeParseJson(await response.text());
-        if (!status) {
-            core.warning("Failed to parse import status response");
-            await sleep(Math.min(pollInterval, deadline - Date.now()));
-            continue;
-        }
-        core.info(`Import status: ${status.status}`);
-        if (status.status === "completed" || status.status === "failed") {
-            return status;
-        }
-        await sleep(Math.min(pollInterval, deadline - Date.now()));
-    }
-    core.setFailed(`Timed out after ${timeoutSeconds}s waiting for import to complete. ` +
-        `The import is still processing — check the Threat Detective dashboard for results.`);
-    return null;
+async function mintToken(audience, signal) {
+    const token = await (0, oidc_1.requestIdToken)(audience, deps, process.env, signal);
+    core.setSecret(token);
+    return token;
 }
-async function writeSummary(upload, importStatus) {
-    const finalStatus = importStatus?.status ?? upload.status;
-    const componentCount = importStatus?.component_count ?? upload.component_count ?? "—";
-    const softwareItemVersionId = importStatus?.software_item_version_id ??
-        upload.software_item_version_id ??
-        "—";
-    const statusEmoji = finalStatus === "completed"
-        ? "\u2705"
-        : finalStatus === "failed"
-            ? "\u274c"
-            : finalStatus === "existing"
-                ? "\u2139\ufe0f"
-                : "\u23f3";
-    await core.summary
-        .addHeading("SBOM Upload — Threat Detective")
-        .addTable([
-        [
-            { data: "Field", header: true },
-            { data: "Value", header: true },
-        ],
-        ["Status", `${statusEmoji} ${escapeHtml(finalStatus)}`],
-        ["Software Item", escapeHtml(upload.software_item_name ?? "—")],
-        ["Version", escapeHtml(upload.version ?? "—")],
-        ["Components", escapeHtml(String(componentCount))],
-        ["Import ID", escapeHtml(upload.import_id ?? "—")],
-        ["Software Item Version ID", escapeHtml(String(softwareItemVersionId))],
-    ])
-        .write();
-}
-function validateApiUrl(raw) {
-    const trimmed = raw.replace(/\/+$/, "");
-    let parsed;
+async function requestToken(audience) {
     try {
-        parsed = new URL(trimmed);
+        return await mintToken(audience);
+    }
+    catch (error) {
+        throw new text_1.ActionError("Failed to acquire OIDC token. Ensure your workflow has:\n\n" +
+            "  permissions:\n" +
+            "    id-token: write\n\n" +
+            `Error: ${(0, text_1.describeError)(error)}`);
+    }
+}
+function setOutputs(upload) {
+    core.setOutput("status", upload.status);
+    if (upload.importId)
+        core.setOutput("import-id", upload.importId);
+    if (upload.softwareItemName) {
+        core.setOutput("software-item-name", upload.softwareItemName);
+    }
+    if (upload.version)
+        core.setOutput("version", upload.version);
+    if (upload.componentCount !== undefined) {
+        core.setOutput("component-count", String(upload.componentCount));
+    }
+    if (upload.softwareItemVersionId) {
+        core.setOutput("software-item-version-id", upload.softwareItemVersionId);
+    }
+}
+async function uploadAndReport() {
+    const inputs = (0, inputs_1.readInputs)((name) => core.getInput(name));
+    const sbom = (0, sbom_1.readSbomFile)(inputs.sbomFile, process.env["GITHUB_WORKSPACE"]);
+    core.info(`SBOM file: ${sbom.path} (${(0, text_1.formatBytes)(sbom.content.length)})`);
+    const apiHost = new URL(inputs.apiUrl).hostname;
+    if (!(0, inputs_1.isThreatDetectiveHost)(apiHost)) {
+        core.warning(`api-url points at ${apiHost}, which is not a Threat Detective host. ` +
+            `The OIDC token (audience "${inputs.audience}") will be sent there.`);
+    }
+    const token = await core.group("Requesting OIDC token", async () => {
+        const value = await requestToken(inputs.audience);
+        core.info("OIDC token acquired successfully");
+        return value;
+    });
+    const upload = await core.group("Uploading SBOM", () => (0, api_1.uploadSbom)({
+        apiUrl: inputs.apiUrl,
+        projectId: inputs.projectId,
+        token,
+        sbom,
+        autoCreate: inputs.autoCreate,
+        softwareItemName: inputs.softwareItemName,
+        version: inputs.version,
+    }, deps));
+    setOutputs(upload);
+    // Everything the server returned is untrusted when it reaches the log
+    if (upload.status === "existing") {
+        core.info(`SBOM already imported: ${(0, text_1.sanitizeForLog)(upload.message ?? "duplicate serial number")}`);
+    }
+    else {
+        core.info(`SBOM queued for import (ID: ${upload.importId ?? "—"}, ` +
+            `software item: ${(0, text_1.sanitizeForLog)(upload.softwareItemName ?? "—")}, ` +
+            `version: ${(0, text_1.sanitizeForLog)(upload.version ?? "—")}, ` +
+            `components: ${upload.componentCount ?? "—"})`);
+    }
+    if (!inputs.waitForCompletion || upload.status !== "queued") {
+        await (0, summary_1.writeSummary)(upload, null, upload.status);
+        return;
+    }
+    const importId = upload.importId;
+    if (!importId) {
+        await (0, summary_1.writeSummary)(upload, null, upload.status);
+        throw new text_1.ActionError("The SBOM was uploaded, but the API did not return an import ID, so " +
+            "completion could not be checked. See the Threat Detective dashboard.");
+    }
+    let importStatus = null;
+    let state = "queued";
+    try {
+        const result = await core.group("Waiting for import completion", () => (0, api_1.pollImport)({
+            apiUrl: inputs.apiUrl,
+            projectId: inputs.projectId,
+            importId,
+            token,
+            refreshToken: (signal) => mintToken(inputs.audience, signal),
+            timeoutSeconds: inputs.pollTimeoutSeconds,
+        }, deps));
+        if (result.outcome === "finished") {
+            importStatus = result.status;
+            state = result.status.status === "failed" ? "failed" : "completed";
+        }
+        else {
+            state = "timeout";
+        }
+    }
+    finally {
+        await (0, summary_1.writeSummary)(upload, importStatus, state);
+    }
+    if (importStatus) {
+        core.setOutput("status", importStatus.status);
+        if (importStatus.componentCount !== undefined) {
+            core.setOutput("component-count", String(importStatus.componentCount));
+        }
+        if (importStatus.softwareItemVersionId) {
+            core.setOutput("software-item-version-id", importStatus.softwareItemVersionId);
+        }
+    }
+    if (state === "timeout") {
+        throw new text_1.ActionError(`Timed out after ${inputs.pollTimeoutSeconds}s waiting for import to complete. ` +
+            "The import is still processing — check the Threat Detective dashboard for results.");
+    }
+    if (state === "failed") {
+        const errors = importStatus?.errorMessages.length
+            ? (0, text_1.sanitizeForLog)(importStatus.errorMessages.join(", "), 1000)
+            : "unknown";
+        throw new text_1.ActionError(`Import failed: ${errors}`);
+    }
+    core.info(`Import completed: ${importStatus?.componentCount ?? 0} components`);
+}
+
+
+/***/ }),
+
+/***/ 594:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.MAX_SBOM_BYTES = void 0;
+exports.readSbomFile = readSbomFile;
+const fs = __importStar(__nccwpck_require__(9896));
+const path = __importStar(__nccwpck_require__(6928));
+const text_1 = __nccwpck_require__(8992);
+exports.MAX_SBOM_BYTES = 50 * 1024 * 1024;
+/**
+ * Reads the SBOM, confined to the workspace when one is given.
+ *
+ * The file is opened once and every check runs against that descriptor, so
+ * the file that was validated is the file that gets uploaded even if the
+ * path is swapped afterwards.
+ */
+function readSbomFile(sbomFile, workspace) {
+    const resolvedPath = path.resolve(sbomFile);
+    // realpath resolves symlinks so a link inside the workspace cannot point
+    // the upload at a file outside it
+    let realPath;
+    try {
+        realPath = fs.realpathSync(resolvedPath);
     }
     catch {
-        throw new Error(`api-url is not a valid URL: ${trimmed}`);
+        throw new text_1.ActionError(`SBOM file not found: ${resolvedPath}`);
     }
-    if (parsed.protocol !== "https:") {
-        throw new Error(`api-url must use HTTPS (got ${parsed.protocol}). ` +
-            "Sending OIDC tokens over plaintext HTTP is not allowed.");
-    }
-    return trimmed;
-}
-function validateSbomPath(sbomFile) {
-    const resolvedPath = path.resolve(sbomFile);
-    if (!fs.existsSync(resolvedPath)) {
-        throw new Error(`SBOM file not found: ${resolvedPath}`);
-    }
-    // realpath resolves symlinks so a link inside the workspace cannot
-    // point the upload at a file outside it
-    const realPath = fs.realpathSync(resolvedPath);
-    const workspace = process.env["GITHUB_WORKSPACE"];
     if (workspace) {
         const realWorkspace = fs.realpathSync(path.resolve(workspace));
         if (realPath !== realWorkspace &&
             !realPath.startsWith(realWorkspace + path.sep)) {
-            throw new Error(`sbom-file must be within the workspace directory (${realWorkspace}). Got: ${realPath}`);
+            throw new text_1.ActionError(`sbom-file must be within the workspace directory (${realWorkspace}). Got: ${realPath}`);
         }
     }
-    return realPath;
-}
-async function fetchWithTimeout(url, init) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    // O_NOFOLLOW: the final path component must not have become a symlink
+    // since realpath ran. O_NONBLOCK: opening a FIFO must not hang the step.
+    // Both are undefined on Windows.
+    const flags = fs.constants.O_RDONLY |
+        (fs.constants.O_NOFOLLOW ?? 0) |
+        (fs.constants.O_NONBLOCK ?? 0);
+    let fd;
     try {
-        return await fetch(url, { ...init, signal: controller.signal });
+        fd = fs.openSync(realPath, flags);
     }
     catch (error) {
-        if (error instanceof DOMException && error.name === "AbortError") {
-            throw new Error(`HTTP request timed out after ${REQUEST_TIMEOUT_MS / 1000}s: ${url}`);
+        throw new text_1.ActionError(`Unable to open SBOM file ${realPath}: ${(0, text_1.describeError)(error)}`);
+    }
+    try {
+        const stats = fs.fstatSync(fd);
+        if (!stats.isFile()) {
+            throw new text_1.ActionError(`sbom-file is not a regular file: ${realPath}`);
         }
-        throw error;
+        if (stats.size === 0) {
+            throw new text_1.ActionError(`SBOM file is empty: ${realPath}`);
+        }
+        if (stats.size > exports.MAX_SBOM_BYTES) {
+            throw new text_1.ActionError("SBOM file exceeds the maximum size of 50MB");
+        }
+        const content = Buffer.alloc(stats.size);
+        let offset = 0;
+        while (offset < content.length) {
+            const read = fs.readSync(fd, content, offset, content.length - offset, null);
+            if (read === 0) {
+                // Truncated after fstat: never upload part of an SBOM
+                throw new text_1.ActionError(`SBOM file changed while it was being read: ${realPath}`);
+            }
+            offset += read;
+        }
+        return {
+            path: realPath,
+            name: path.basename(realPath),
+            content,
+        };
     }
     finally {
-        clearTimeout(timeoutId);
+        fs.closeSync(fd);
     }
+}
+
+
+/***/ }),
+
+/***/ 8855:
+/***/ (function(__unused_webpack_module, exports, __nccwpck_require__) {
+
+"use strict";
+
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.summaryRows = summaryRows;
+exports.writeSummary = writeSummary;
+const core = __importStar(__nccwpck_require__(7484));
+const text_1 = __nccwpck_require__(8992);
+const STATUS_LABELS = {
+    completed: "\u2705 completed",
+    failed: "\u274c failed",
+    existing: "\u2139\ufe0f existing",
+    queued: "\u23f3 queued",
+    timeout: "\u23f3 queued (timed out waiting for completion)",
+};
+function summaryRows(upload, importStatus, state) {
+    const componentCount = importStatus?.componentCount ?? upload.componentCount ?? "—";
+    const versionId = importStatus?.softwareItemVersionId ?? upload.softwareItemVersionId ?? "—";
+    return [
+        ["Status", STATUS_LABELS[state]],
+        ["Software Item", (0, text_1.escapeHtml)(upload.softwareItemName ?? "—")],
+        ["Version", (0, text_1.escapeHtml)(upload.version ?? "—")],
+        ["Components", (0, text_1.escapeHtml)(String(componentCount))],
+        ["Import ID", (0, text_1.escapeHtml)(upload.importId ?? "—")],
+        ["Software Item Version ID", (0, text_1.escapeHtml)(String(versionId))],
+    ];
+}
+/**
+ * Writes the job summary. Best effort: by this point the SBOM has been
+ * uploaded, and an environment without job summaries must not turn that
+ * into a failed step.
+ */
+async function writeSummary(upload, importStatus, state) {
+    try {
+        await core.summary
+            .addHeading("SBOM Upload — Threat Detective")
+            .addTable([
+            [
+                { data: "Field", header: true },
+                { data: "Value", header: true },
+            ],
+            ...summaryRows(upload, importStatus, state),
+        ])
+            .write();
+    }
+    catch (error) {
+        core.info(`Job summary was not written: ${(0, text_1.describeError)(error)}`);
+    }
+}
+
+
+/***/ }),
+
+/***/ 8992:
+/***/ ((__unused_webpack_module, exports) => {
+
+"use strict";
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+exports.ActionError = void 0;
+exports.truncate = truncate;
+exports.sanitizeForLog = sanitizeForLog;
+exports.escapeHtml = escapeHtml;
+exports.formatBytes = formatBytes;
+exports.describeError = describeError;
+/**
+ * An expected, user-actionable failure. Its message is reported verbatim;
+ * anything else that is thrown is reported as an unexpected error.
+ */
+class ActionError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = "ActionError";
+    }
+}
+exports.ActionError = ActionError;
+const DEFAULT_MAX_LENGTH = 500;
+// C0/C1 control characters plus the Unicode line and paragraph separators
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+function truncate(s, maxLength = DEFAULT_MAX_LENGTH) {
+    if (s.length <= maxLength)
+        return s;
+    return s.substring(0, maxLength) + "... (truncated)";
+}
+/**
+ * Makes an untrusted value safe to write to the job log. The runner treats
+ * any stdout line starting with "::" as a workflow command, so a value
+ * containing a newline could otherwise inject commands such as ::add-mask::
+ * or ::error::. Collapsing control characters keeps it on a single line.
+ * The runner also still honours the legacy "##[command]" form, and looks
+ * for it anywhere in a line, so that marker is broken up as well.
+ */
+function sanitizeForLog(value, maxLength = DEFAULT_MAX_LENGTH) {
+    const s = typeof value === "string" ? value : String(value);
+    const singleLine = s
+        .replace(CONTROL_CHARACTERS, " ")
+        .replace(/##\[/g, "## [");
+    return truncate(singleLine.trim(), maxLength);
 }
 function escapeHtml(s) {
     return s
@@ -31882,30 +33236,6 @@ function escapeHtml(s) {
         .replace(/"/g, "&quot;")
         .replace(/'/g, "&#39;");
 }
-function truncate(s, maxLength = MAX_ERROR_BODY_LENGTH) {
-    if (s.length <= maxLength)
-        return s;
-    return s.substring(0, maxLength) + "... (truncated)";
-}
-function parseRetryAfterSeconds(header, fallback) {
-    // Retry-After may be an HTTP-date rather than delta-seconds; treat
-    // anything non-numeric as the fallback instead of propagating NaN
-    const parsed = parseInt(header ?? "", 10);
-    return Number.isNaN(parsed) || parsed < 0 ? fallback : parsed;
-}
-function safeParseJson(text) {
-    try {
-        return JSON.parse(text);
-    }
-    catch {
-        return null;
-    }
-}
-function sleep(ms) {
-    if (ms <= 0)
-        return Promise.resolve();
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
 function formatBytes(bytes) {
     if (bytes < 1024)
         return `${bytes} B`;
@@ -31913,7 +33243,34 @@ function formatBytes(bytes) {
         return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-run();
+/**
+ * Describes an error including its `cause` chain. fetch() reports every
+ * network failure as "fetch failed" and puts the real reason (DNS, TLS,
+ * connection refused) in `cause`, so the top-level message alone is useless.
+ */
+function describeError(error) {
+    const parts = [];
+    let current = error;
+    for (let depth = 0; depth < 5 && current != null; depth++) {
+        if (!(current instanceof Error)) {
+            parts.push(String(current));
+            break;
+        }
+        let message = current.message;
+        if (!message && current instanceof AggregateError) {
+            message = current.errors
+                .map((e) => (e instanceof Error ? e.message : String(e)))
+                .join("; ");
+        }
+        if (!message) {
+            message = current.code ?? "";
+        }
+        if (message && !parts.includes(message))
+            parts.push(message);
+        current = current.cause;
+    }
+    return sanitizeForLog(parts.join(": ") || "unknown error", 1000);
+}
 
 
 /***/ }),
@@ -32228,12 +33585,18 @@ module.exports = require("util");
 /******/ 	if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = __dirname + "/";
 /******/ 	
 /************************************************************************/
-/******/ 	
-/******/ 	// startup
-/******/ 	// Load entry module and return exports
-/******/ 	// This entry module is referenced by other modules so it can't be inlined
-/******/ 	var __webpack_exports__ = __nccwpck_require__(1730);
-/******/ 	module.exports = __webpack_exports__;
-/******/ 	
+var __webpack_exports__ = {};
+// This entry need to be wrapped in an IIFE because it need to be in strict mode.
+(() => {
+"use strict";
+var exports = __webpack_exports__;
+
+Object.defineProperty(exports, "__esModule", ({ value: true }));
+const run_1 = __nccwpck_require__(9786);
+void (0, run_1.run)();
+
+})();
+
+module.exports = __webpack_exports__;
 /******/ })()
 ;

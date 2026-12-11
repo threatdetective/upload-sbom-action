@@ -4,9 +4,13 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # Note: npm bumps change the bundled dist/index.js. Check out the
-    # dependabot branch, run `npm run build`, and commit dist/ before
-    # merging — the lint workflow enforces this.
+    # Wait a week before proposing a new version, so a compromised release
+    # has time to be noticed and pulled. Security updates are not delayed.
+    cooldown:
+      default-days: 7
+    # Note: bumps to runtime dependencies change the bundled dist/index.js.
+    # Check out the dependabot branch, run `npm ci --ignore-scripts` and
+    # `npm run build`, and commit dist/ before merging. CI enforces this.
     groups:
       npm-dependencies:
         patterns:
@@ -16,3 +20,5 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
